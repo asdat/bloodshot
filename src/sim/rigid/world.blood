@@ -199,7 +199,16 @@ priv fn pair_count_dec(mut counts: Map<u64, u32>, a: u32, b: u32) {
 /// Insert an N-wheel `VehicleRig` and return its dense index.
 pub fn RigidWorld.push_vehicle(mut w: RigidWorld, move rig: VehicleRig) -> u32 {
     let id = w.vehicles.len().to_u32()
-    w.vehicles.push(vehicle_state_new(move rig, id))
+    let state = vehicle_state_new(move rig, id)
+    let ci = state.rig.chassis.to_u64()
+    if state.rig.rolling_start && ci < w.bodies.len() {
+        for i in 0..state.runtime.len() {
+            let omega = wheel_rolling_omega(w.bodies[ci], state.rig.wheels[i])
+            state.runtime[i].omega = omega
+            state.runtime[i].last.omega = omega
+        }
+    }
+    w.vehicles.push(move state)
     id
 }
 

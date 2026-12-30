@@ -652,3 +652,21 @@ test "bloodshot.rigid: warm RigidWorld.step performs zero heap allocations and s
     for _ in 0u64..25u64 { w2.step(dt) }
     assert hash_rigid_poses(w2, n2) == digest
 }
+
+priv fn coasted_speed(rolling_start: bool) -> f32 {
+    let w = RigidWorld.new(RigidConfig { substep_hz: 480 })
+    w.push_plane(StaticPlane { surface: .Asphalt })
+    let car = w.push_body(BodySpec {
+        position: v3(0.0, 0.56, 0.0), velocity: v3(0.0, 0.0, 14.0), mass: 1200.0
+        can_sleep: false, linear_damping: 0.0
+        colliders: [RigidCollider { shape: .Obb { half: v3(0.88, 0.29, 2.05) } }]
+    })
+    let _ = w.push_vehicle(VehicleRig { rolling_start, ..build_four_wheel_rig(car, 0.78, 1.28, 0.0) })
+    w.step(1.0)
+    w.pose(car).velocity.z
+}
+
+test "bloodshot.rigid: rolling_start keeps a coasting car at speed instead of skidding on parked wheels" {
+    assert coasted_speed(true) > 13.9
+    assert coasted_speed(false) < 13.6
+}

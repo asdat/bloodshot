@@ -73,6 +73,9 @@ pub struct VehicleRig {
     pub input: VehicleInput = VehicleInput {}
     /// Optional sorted input schedule; when non-empty, overrides `input` during stepping.
     pub input_keys: Vec<VehicleInputKey> = []
+    /// Start each wheel at the spin that matches the chassis velocity. The default leaves
+    /// wheels at rest, so a car pushed at speed skids and slows until they spin up.
+    pub rolling_start: bool = false
 }
 
 /// Per-wheel telemetry sample recorded in `RigidTrack`.
@@ -133,6 +136,14 @@ priv fn vehicle_state_new(move rig: VehicleRig, vehicle_idx: u32) -> VehicleStat
         })
     }
     VehicleState { rig, runtime }
+}
+
+/// Free-rolling spin (rad/s) of `spec` on a chassis already moving with `body`'s velocity.
+priv fn wheel_rolling_omega(body: RigidBodyState, spec: WheelSpec) -> f32 {
+    let hub = body.pos.add(body.rot.rotate(spec.mount_local))
+    let fwd = vector_unit_or(body.rot.rotate(spec.forward_local), v3(0.0, 0.0, 1.0))
+    let omega = rigid_body_vel_at(body, hub).dot(fwd) / std.num.max<f32>(spec.radius, 0.05f32)
+    if std.f32.is_finite(omega) { clamp_f32(omega, -250.0f32, 250.0f32) } else { 0.0f32 }
 }
 
 priv fn sample_vehicle_input(rig: VehicleRig, t: f32) -> VehicleInput {
