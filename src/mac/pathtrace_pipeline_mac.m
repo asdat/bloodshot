@@ -1,4 +1,4 @@
-// The traversal tags select static, rigid or deforming geometry. Everything else is a value
+// Traversal tags select instance and primitive motion. Everything else is a value
 // specialization of the same path integrator, keyed by the exposure's contents.
 #import "pathtrace_internal.h"
 #import "pathtrace_cache.h"
@@ -18,7 +18,13 @@ static const char *const names[] = {
     "has_filter", "has_adaptive", "has_knee", "has_procedural",
     "has_lights", "has_split", "has_bounces", "has_standard", "has_panes", "has_thermal",
     "has_subsurface", "has_fiber", "has_local_light", "has_alpha", "has_holdout", "has_cryo", "has_fuzz", "has_pom",
-        "has_mat_ext", "has_hetero_medium", "has_null_medium_tlas", "has_light_tree"
+    "has_mat_ext", "has_hetero_medium", "has_null_medium_tlas", "has_light_tree",
+    "has_small_light_pick", "has_thin_glass", "has_shadow_groups", "has_srt",
+    "has_instance_motion", "has_diffuse_transmission", "has_rough_glass",
+    "has_light_scale", "has_partial_metal", "has_spot_lights", "has_point_lights",
+    "has_dir_lights", "has_diffuse_rough", "has_multi_small_lights",
+    "has_wide_tri", "has_aniso", "has_spec_tint", "has_coat_tint",
+    "has_soft_panels", "has_one_sided_lights"
 };
 enum {
     Fields = sizeof(names) / sizeof(names[0]),
@@ -34,6 +40,7 @@ enum {
     FcSpheres,
     FcFlatLoop,
     FcPlanarLights,
+    FcSplitTlas,
     PipeCacheCap = 48,
     ArchiveVersion = 3,
 };
@@ -52,8 +59,8 @@ static inline bool trace_key_equal(BsTraceKey a, BsTraceKey b) {
 typedef struct {
     uint64_t mask;
     unsigned motion, lanes, aovMask;
-    bool deforming, white, generic, ties, studioMIS;
-    bool writePrimary, hasSpheres, surfaceOnly, flatLoop, planarLights, needOrder;
+    bool white, generic, ties, studioMIS;
+    bool writePrimary, hasSpheres, surfaceOnly, flatLoop, planarLights, needOrder, splitTlas;
 } BsTraceKeySpec;
 
 typedef struct {
@@ -81,7 +88,6 @@ static BsPipelineState g_pipe;
 static_assert(((BsAovDefault | BsAovMedia | BsAovLightGroups) >> 23) == 0);
 static inline BsTraceKey trace_key_make(const BsTraceKeySpec *sp) {
     uint64_t flags = ((uint64_t)(sp->motion & 3u) << 0)
-                   | ((uint64_t)(sp->deforming ? 1u : 0u) << 2)
                    | ((uint64_t)(sp->white ? 1u : 0u) << 3)
                    | ((uint64_t)(sp->generic ? 1u : 0u) << 4)
                    | ((uint64_t)(sp->ties ? 1u : 0u) << 5)
@@ -93,7 +99,8 @@ static inline BsTraceKey trace_key_make(const BsTraceKeySpec *sp) {
                    | ((uint64_t)(sp->surfaceOnly ? 1u : 0u) << 40)
                    | ((uint64_t)(sp->flatLoop ? 1u : 0u) << 41)
                    | ((uint64_t)(sp->planarLights ? 1u : 0u) << 42)
-                   | ((uint64_t)(sp->needOrder ? 1u : 0u) << 43);
+                   | ((uint64_t)(sp->needOrder ? 1u : 0u) << 43)
+                   | ((uint64_t)(sp->splitTlas ? 1u : 0u) << 44);
     return (BsTraceKey){ .features = sp->mask, .flags = flags };
 }
 
@@ -110,17 +117,18 @@ NSString *bs_trace_constants(void) {
                      "constant bool write_primary [[function_constant(%u)]];\n"
                      "constant bool has_spheres [[function_constant(%u)]];\n"
                      "constant bool flat_loop [[function_constant(%u)]];\n"
-                     "constant bool planar_lights [[function_constant(%u)]];\n#else\n",
+                     "constant bool planar_lights [[function_constant(%u)]];\n"
+                     "constant bool has_split_tlas [[function_constant(%u)]];\n#else\n",
                      (unsigned)FcWhite,(unsigned)FcLanes,(unsigned)FcRuntime,
                      (unsigned)FcTies,(unsigned)FcStudioMis,(unsigned)FcAovMask,(unsigned)FcWritePrimary,
-                     (unsigned)FcSpheres,(unsigned)FcFlatLoop,(unsigned)FcPlanarLights];
+                     (unsigned)FcSpheres,(unsigned)FcFlatLoop,(unsigned)FcPlanarLights,(unsigned)FcSplitTlas];
     for (unsigned i=0;i<Fields;++i)
         [s appendFormat:@"constant bool %s=true;\n",names[i]];
     [s appendString:@"constant bool white_reference=false;\nconstant uint sample_lanes=1;\n"
                      "constant bool runtime_features=true;\nconstant bool has_ties=true;\n"
                      "constant bool studio_mis=false;\nconstant uint aov_mask=0;\n"
                      "constant bool write_primary=false;\nconstant bool has_spheres=false;\n"
-                     "constant bool flat_loop=false;\nconstant bool planar_lights=false;\n"
+                     "constant bool flat_loop=false;\nconstant bool planar_lights=false;\nconstant bool has_split_tlas=false;\n"
                      "#endif\n"];
     [s appendFormat:@"constant bool write_aov=(aov_mask & %uu)!=0;\n"
                      "constant bool write_volume=(aov_mask & %uu)!=0;\n"
@@ -135,6 +143,8 @@ NSString *bs_trace_constants(void) {
                      "constant uint kBsCountMask=0x%08xu;\n",
                      (unsigned)BS_SPAN_GROOM,(unsigned)BS_SPAN_PAINT,
                      (unsigned)BS_SPAN_MOVING,(unsigned)BS_SPAN_COUNT_MASK];
+    [s appendFormat:@"constant uint kSmallLightPickMax=%uu;\nconstant uint kPanelLoopMax=%uu;\n",
+                     (unsigned)BsSmallLightPickMax, (unsigned)BsPanelLoopMax];
     return s;
 }
 
@@ -222,12 +232,39 @@ static uint64_t features(const BsTrace *frame, bool *outAlpha, bool *outSphereEm
     const BsObject *list=frame->objects.contents;
     bool glass=false, panes=false, coat=false, film=false, anyFilmNm=false, water=false, regolith=false, maps=false;
     bool subsurface=false, fiber=false, alpha=false, holdout=false, fuzz=false, pom=false;
+    bool thinGlass=false, shadowGroups=false, srt=false, instanceMotion=false;
+    bool diffuseTransmission=false, roughGlass=false;
+    bool lightScale=false, partialMetal=false, spotLights=false, pointLights=false, dirLights=false, diffuseRough=false;
+    bool aniso=false, specTint=false, coatTint=false, softPanels=false, oneSidedLights=false;
     bool standard=false, stars=false, corona=false, dispersion=false, medium=false, weather=false, procedural=false;
     const BsObject *spList=(const BsObject *)frame->spheres.objectsData.bytes;
     const NSUInteger totalObjs=frame->count+frame->spheres.cloudCount;
     for (NSUInteger i=0;i<totalObjs;++i) {
         const BsObject *m=i<frame->count ? list+i : spList+(i-frame->count);
         if (m->finish.w==BS_DRAW_LENS || m->finish.w==BS_DRAW_CRYO || m->finish.w==BS_DRAW_FOG) continue;
+        thinGlass|=m->finish.w==BS_DRAW_INSTANCE && m->media.w>0;
+        shadowGroups|=m->finish.w>0 && m->cone.w>0;
+        srt|=m->closeOrigin.w==BS_MOTION_SRT;
+        instanceMotion|=m->closeOrigin.w>0;
+        diffuseTransmission|=m->finish.w==BS_DRAW_INSTANCE && m->lamp.z>0;
+        roughGlass|=m->finish.w==BS_DRAW_INSTANCE && m->medium.w>1 && m->lamp.y>0;
+        {
+            const float kw=m->finish.w;
+            if (kw==BS_DRAW_SOFTBOX || kw==BS_DRAW_STUDIO_LIGHT || kw==BS_DRAW_DIFFUSER ||
+                kw==BS_DRAW_SILK || kw==BS_DRAW_POINT_LIGHT || kw==BS_DRAW_BOUNCE_CARD)
+                lightScale|=m->lamp.w!=1.f;
+            if (kw==BS_DRAW_BOUNCE_CARD) lightScale|=m->cone.y>0.f;
+            spotLights|=kw==BS_DRAW_SPOT;
+            pointLights|=kw==BS_DRAW_POINT_LIGHT;
+            dirLights|=kw==BS_DRAW_DIRECTIONAL;
+            diffuseRough|=kw==BS_DRAW_INSTANCE && m->surface.y>0.f;
+            partialMetal|=m->emit.w>0.f && m->emit.w<1.f;
+            aniso|=m->optic.x!=0.f;
+            specTint|=kw==BS_DRAW_INSTANCE && (m->spec_tint.x!=1.f || m->spec_tint.y!=1.f || m->spec_tint.z!=1.f);
+            coatTint|=m->finish.x>0.f && (m->coat.x!=1.f || m->coat.y!=1.f || m->coat.z!=1.f);
+            softPanels|=kw==BS_DRAW_DIFFUSER || kw==BS_DRAW_SILK;
+            oneSidedLights|=(kw==BS_DRAW_STUDIO_LIGHT || kw==BS_DRAW_BOUNCE_CARD) && m->cone.x>0.f;
+        }
         stars|=m->finish.w==BS_DRAW_STAR;
         corona|=m->finish.w==BS_DRAW_STAR && (simd_reduce_max(m->cone)>0 || m->optic.w>0);
         standard|=m->finish.w==BS_DRAW_INSTANCE;
@@ -270,12 +307,28 @@ static uint64_t features(const BsTrace *frame, bool *outAlpha, bool *outSphereEm
     }
     bool active[]={
         c[BS_CAM_AIR_SIGMA_S]>0 || c[BS_CAM_AIR_SIGMA_A]>0,corona,c[BS_CAM_PHOTONS]>0,c[BS_CAM_PROBE_ITERS]>0,
-        glass,frame->transforms!=nil || c[BS_CAM_CLOSE_TAN_HALF_FOV]>0,regolith,water,coat,
+        // has_motion selects camera interpolation only. Moving instances
+        // and two-pose geometry have independent traversal and shader keys.
+        glass,c[BS_CAM_CLOSE_TAN_HALF_FOV]>0,regolith,water,coat,
         film,maps,dispersion,medium,weather,
         stars,c[BS_CAM_GPU_SUN_INDEX]>0,c[BS_CAM_HDRI_PROB]>0,c[BS_CAM_DI_CANDIDATES]>0,c[BS_CAM_HISTORY_COUNT]>0,
         c[BS_CAM_DENOISE_PASSES]>0,c[BS_CAM_ADAPTIVE_ERROR]>0 && c[BS_CAM_MIN_SPP]<c[BS_CAM_SPP],c[BS_CAM_FIREFLY_LIMIT]>0,procedural,
         c[BS_CAM_GPU_LIGHT_COUNT]>0,c[BS_CAM_SPLIT_GLASS]>0,c[BS_CAM_BOUNCES]>1,standard,panes,frame->plume!=nil,subsurface,fiber,
-        frame->localLight.x>0 || frame->localLight.w>0 || frame->extra.fog0.x>0,alpha,holdout,frame->cryo.lo.w>0,fuzz,pom,matExt,frame->mediums.active,frame->mediums.tlasNulls,frame->lightTree!=nil
+        frame->localLight.x>0 || frame->localLight.w>0 || frame->extra.fog0.x>0,alpha,holdout,frame->cryo.lo.w>0,fuzz,pom,matExt,frame->mediums.active,frame->mediums.tlasNulls,frame->lightTree!=nil,
+        !frame->lightTree && c[BS_CAM_GPU_LIGHT_COUNT]>1 && c[BS_CAM_GPU_LIGHT_COUNT]<=BsSmallLightPickMax,
+        thinGlass, shadowGroups, srt, instanceMotion, diffuseTransmission || matExt,
+        // The dispatch may override filter_glossy after pipeline selection.
+        roughGlass || matExt || frame->extra.fog2.z>0 || getenv("BLOODSHOT_FILTER_GLOSSY")!=NULL,
+        lightScale,
+        partialMetal || maps || procedural || weather || matExt,
+        spotLights, pointLights, dirLights,
+        diffuseRough || matExt,
+        !frame->lightTree && c[BS_CAM_GPU_LIGHT_COUNT]>2 && c[BS_CAM_GPU_LIGHT_COUNT]<=BsSmallLightPickMax,
+        frame->hasWideTri,
+        aniso || matExt,
+        specTint || matExt,
+        coatTint || matExt,
+        softPanels, oneSidedLights
     };
     static_assert(sizeof(active)/sizeof(active[0])==Fields);
     bool sphereEmit=false;
@@ -327,10 +380,9 @@ static inline double pso_ms_since(uint64_t t0) {
     return (double)(clock_gettime_nsec_np(CLOCK_MONOTONIC_RAW) - t0) * 1.0e-6;
 }
 
-static id<MTLComputePipelineState> build(id<MTLDevice> device, id<MTLFunction> fn,
-                                         id<MTLFunction> order, id<MTLFunction> sphereIsect,
-                                         NSURL *url, bool generic, uint32_t stripe,
-                                         double libMs, NSError **err) {
+static MTLComputePipelineDescriptor *trace_pipeline_desc(id<MTLFunction> fn,
+                                                         id<MTLFunction> order,
+                                                         id<MTLFunction> sphereIsect) {
     MTLComputePipelineDescriptor *p=[MTLComputePipelineDescriptor new];
     p.computeFunction=fn;
     if (order || sphereIsect) {
@@ -339,6 +391,55 @@ static id<MTLComputePipelineState> build(id<MTLDevice> device, id<MTLFunction> f
         else links.functions=order ? @[order] : @[sphereIsect];
         p.linkedFunctions=links;
     }
+    return p;
+}
+
+// Keep radiance sums un-reassociated and FMA contraction expression-local so
+// generic and specialized PSOs stay consistent under MTLMathModeRelaxed.
+// Gate on macOS 15+ alongside MTLMathModeRelaxed so older OSes stay untouched.
+static NSString *trace_source_prefix(void) {
+    if (@available(macOS 15.0,*))
+        return @"#define SPECIALIZE 1\n#pragma clang fp reassociate(off) contract(on)\n";
+    return @"#define SPECIALIZE 1\n";
+}
+
+static MTLCompileOptions *trace_compile_options(bool generic, uint64_t *mathMode,
+                                                uint64_t *mathFP, uint64_t *optLevel) {
+    // Relaxed math lowers strict IEEE divides to fast reciprocals while keeping
+    // Inf and NaN semantics intact; trace_source_prefix blocks reassociation and
+    // cross-statement FMA. Keep the same transcendental implementations.
+    MTLCompileOptions *options=[MTLCompileOptions new];
+    *mathMode=0; *mathFP=0; *optLevel=0;
+    if (@available(macOS 15.0,*)) {
+        options.mathMode=MTLMathModeRelaxed;
+        options.mathFloatingPointFunctions=MTLMathFloatingPointFunctionsFast;
+        *mathMode=(uint64_t)options.mathMode;
+        *mathFP=(uint64_t)options.mathFloatingPointFunctions;
+    } else {
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Wdeprecated-declarations"
+        options.fastMathEnabled=NO;
+#pragma clang diagnostic pop
+        *mathMode=0;
+        *mathFP=1;
+    }
+    // BsControlGeneric enables all feature constants at once for parity
+    // checks; size optimization avoids megakernel inlining/unrolling blowup
+    // in MTLCompilerService while keeping specialized PSOs on default opt.
+    if (generic) {
+        if (@available(macOS 13.0,*)) {
+            options.optimizationLevel=MTLLibraryOptimizationLevelSize;
+            *optLevel=(uint64_t)options.optimizationLevel;
+        }
+    }
+    return options;
+}
+
+static id<MTLComputePipelineState> build(id<MTLDevice> device, id<MTLFunction> fn,
+                                         id<MTLFunction> order, id<MTLFunction> sphereIsect,
+                                         NSURL *url, bool generic, uint32_t stripe,
+                                         double libMs, NSError **err) {
+    MTLComputePipelineDescriptor *p=trace_pipeline_desc(fn,order,sphereIsect);
     char lockName[32];
     if (generic) snprintf(lockName, sizeof(lockName), ".trace-generic.lock");
     else snprintf(lockName, sizeof(lockName), ".trace-compile-%x.lock", stripe & 15u);
@@ -354,6 +455,14 @@ static id<MTLComputePipelineState> build(id<MTLDevice> device, id<MTLFunction> f
 
 @implementation BsTraceProgram
 @end
+
+bool bs_trace_wants_split_tlas(const BsTrace *frame) {
+    if (!frame || bs_traversal(frame) != BsRigid || frame->hasTies || !trace_surface_only(frame))
+        return false;
+    bool hasAlpha = false, sphereEmit = false;
+    (void)features(frame, &hasAlpha, &sphereEmit);
+    return !hasAlpha;
+}
 
 BsTraceProgram *bs_trace_pipeline(const BsTrace *frame, char *err, size_t cap) {
     id<MTLDevice> device=bs_metal_device();
@@ -382,6 +491,8 @@ BsTraceProgram *bs_trace_pipeline(const BsTrace *frame, char *err, size_t cap) {
     bool hasSpheres=frame->spheres.totalCount>0u;
     bool needOrder=ties || hasAlpha || generic || (motion!=0u && frame->mediums.tlasNulls);
     bool planarLights=!generic && frame->planarLightsOnly && !sphereEmit;
+    bool splitTlas=surfaceOnly && !needOrder && motion==BsRigid &&
+                   frame->staticTree!=nil && frame->movingTree!=nil;
     unsigned tier=surfaceOnly ? 1u : (generic ? 2u : 0u);
     // Keep the same camera reduction for every media subset. Specializing
     // individual channels can drop color components on Metal. The bound
@@ -391,10 +502,10 @@ BsTraceProgram *bs_trace_pipeline(const BsTrace *frame, char *err, size_t cap) {
     if (aovMask&BsAovLightGroups) aovMask|=BsAovLightGroups;
     BsTraceKey key = trace_key_make(&(BsTraceKeySpec){
         .mask = mask, .motion = motion, .lanes = lanes, .aovMask = aovMask,
-        .deforming = frame->deforming, .white = white, .generic = generic,
+        .white = white, .generic = generic,
         .ties = ties, .studioMIS = frame->studioMIS, .writePrimary = writePrimary,
         .hasSpheres = hasSpheres, .surfaceOnly = surfaceOnly, .flatLoop = flatLoop,
-        .planarLights = planarLights, .needOrder = needOrder,
+        .planarLights = planarLights, .needOrder = needOrder, .splitTlas = splitTlas,
     });
     for (int i=0;i<PipeCacheCap;++i) {
         BsPipeCacheEntry *e=&g_pipe.cache[i];
@@ -405,48 +516,22 @@ BsTraceProgram *bs_trace_pipeline(const BsTrace *frame, char *err, size_t cap) {
     }
     NSError *failure=nil;
     BsPipeLibEntry *slot=&g_pipe.libs[motion][tier];
-    double libMs=0.0;
-    if (!slot->lib || slot->dev!=device) {
-        const bool logInfo = getenv("BLOODSHOT_GPU_INFO") != NULL;
-        const uint64_t tLib = logInfo ? clock_gettime_nsec_np(CLOCK_MONOTONIC_RAW) : 0;
+    if (slot->dev!=device) *slot=(BsPipeLibEntry){ .dev=device };
+    const bool logInfo = getenv("BLOODSHOT_GPU_INFO") != NULL;
+    // BsControlLinear only switches output readback; BsControlGeneric and BsControlWhite
+    // (and every derived constant, tier, lane count, and linked function) are encoded in key.
+    const unsigned cachedControl = BsControlLinear | BsControlGeneric | BsControlWhite;
+    const bool canCache = (frame->control & ~cachedControl) == 0 && !bs_cache_disabled();
+    NSString *source=nil;
+    MTLCompileOptions *options=nil;
+    uint64_t mathMode=0, mathFP=0, optLevel=0;
+    const bool needDigest = canCache && slot->digest.hi==0 && slot->digest.lo==0;
+    if (!slot->lib && (needDigest || !canCache)) {
         NSString *body=surfaceOnly ? bs_trace_surface_msl(motion) : bs_trace_ray_msl(motion);
-        NSString *source=[@"#define SPECIALIZE 1\n" stringByAppendingString:body];
-        // Function constants may remove branches, never reassociate a
-        // radiance sum. Keep the same transcendental implementations.
-        MTLCompileOptions *options=[MTLCompileOptions new];
-        uint64_t mathMode=0, mathFP=0, optLevel=0;
-        if (@available(macOS 15.0,*)) {
-            options.mathMode=MTLMathModeSafe;
-            options.mathFloatingPointFunctions=MTLMathFloatingPointFunctionsFast;
-            mathMode=(uint64_t)options.mathMode;
-            mathFP=(uint64_t)options.mathFloatingPointFunctions;
-        } else {
-#pragma clang diagnostic push
-#pragma clang diagnostic ignored "-Wdeprecated-declarations"
-            options.fastMathEnabled=NO;
-#pragma clang diagnostic pop
-            mathMode=0;
-            mathFP=1;
-        }
-        // BsControlGeneric enables all 41 feature constants at once for parity
-        // checks; size optimization avoids megakernel inlining/unrolling blowup
-        // in MTLCompilerService while keeping specialized PSOs on default opt.
-        if (generic) {
-            if (@available(macOS 13.0,*)) {
-                options.optimizationLevel=MTLLibraryOptimizationLevelSize;
-                optLevel=(uint64_t)options.optimizationLevel;
-            }
-        }
-        id<MTLLibrary> lib=[device newLibraryWithSource:source options:options error:&failure];
-        if (!lib) {
-            bs_err_set_ns(err,cap,"compiling the specialized ray library",failure);
-            return nil;
-        }
-        if (logInfo) libMs=pso_ms_since(tLib);
-        *slot=(BsPipeLibEntry){
-            .dev=device, .lib=lib,
-            .digest=source_digest(device,motion,surfaceOnly,mathMode,mathFP,optLevel,source),
-        };
+        source=[trace_source_prefix() stringByAppendingString:body];
+        options=trace_compile_options(generic,&mathMode,&mathFP,&optLevel);
+        if (needDigest)
+            slot->digest=source_digest(device,motion,surfaceOnly,mathMode,mathFP,optLevel,source);
     }
     MTLFunctionConstantValues *values=[MTLFunctionConstantValues new];
     for (unsigned i=0;i<Fields;++i) {
@@ -463,19 +548,67 @@ BsTraceProgram *bs_trace_pipeline(const BsTrace *frame, char *err, size_t cap) {
     [values setConstantValue:&hasSpheres type:MTLDataTypeBool atIndex:FcSpheres];
     [values setConstantValue:&flatLoop type:MTLDataTypeBool atIndex:FcFlatLoop];
     [values setConstantValue:&planarLights type:MTLDataTypeBool atIndex:FcPlanarLights];
-    id<MTLLibrary> lib=slot->lib;
-    id<MTLFunction> fn=[lib newFunctionWithName:@"trace_paths" constantValues:values error:&failure];
-    // BsControlLinear only switches output readback; BsControlGeneric and BsControlWhite
-    // (and every derived constant, tier, lane count, and linked function) are encoded in key.
-    const unsigned cachedControl = BsControlLinear | BsControlGeneric | BsControlWhite;
-    NSURL *url=(frame->control & ~cachedControl) ? nil : archive_path(slot->digest,key);
-    id<MTLFunction> order=needOrder ? [lib newFunctionWithName:@"first_face"] : nil;
-    id<MTLFunction> sphereFn=hasSpheres ? [lib newFunctionWithName:@"isect_sphere"] : nil;
-    uint32_t stripe=(uint32_t)((key.features ^ (key.features >> 32) ^ key.flags ^ (key.flags >> 32)) & 15u);
-    id<MTLComputePipelineState> pso=fn && (!needOrder || order) &&
-        (!hasSpheres || sphereFn) ? build(device,fn,order,sphereFn,url,generic,stripe,libMs,&failure) : nil;
+    [values setConstantValue:&splitTlas type:MTLDataTypeBool atIndex:FcSplitTlas];
+    NSURL *url=canCache ? archive_path(slot->digest,key) : nil;
+    double libMs=0.0;
+    id<MTLFunction> order=nil, sphereFn=nil;
+    id<MTLComputePipelineState> pso=nil;
+    // Warm fast path: open the embedded AIR library directly from the binary archive
+    // to skip newLibraryWithSource:. Keep slot->lib nil because a per-specialization
+    // archive only embeds the functions referenced by that key.
+    if (!slot->lib && url) {
+        id<MTLLibrary> wlib=bs_metal_archive_open_library(device,url,&libMs);
+        if (wlib) {
+            NSError *ignored=nil;
+            id<MTLFunction> wfn=[wlib newFunctionWithName:@"trace_paths" constantValues:values error:&ignored];
+            id<MTLFunction> worder=needOrder ? [wlib newFunctionWithName:@"first_face"] : nil;
+            id<MTLFunction> wsphere=hasSpheres ? [wlib newFunctionWithName:@"isect_sphere"] : nil;
+            if (wfn && (!needOrder || worder) && (!hasSpheres || wsphere)) {
+                MTLComputePipelineDescriptor *p=trace_pipeline_desc(wfn,worder,wsphere);
+                const uint64_t tPso=logInfo ? clock_gettime_nsec_np(CLOCK_MONOTONIC_RAW) : 0;
+                id<MTLComputePipelineState> hit=nil;
+                if (bs_metal_archive_try_load(device,@[p],url,MTLPipelineOptionNone,&hit,NULL) &&
+                    (!worder || [hit functionHandleWithFunction:worder]) &&
+                    (!wsphere || [hit functionHandleWithFunction:wsphere])) {
+                    pso=hit; order=worder; sphereFn=wsphere;
+                    if (logInfo)
+                        fprintf(stderr,"trace: pso generic=%d hit=warm lib_ms=%.1f pso_ms=%.1f\n",
+                                generic ? 1 : 0,libMs,pso_ms_since(tPso));
+                }
+            }
+        }
+    }
     if (!pso) {
-        bs_err_set_ns(err,cap,"specializing Scene3D trace_paths",failure);
+        if (!slot->lib) {
+            const uint64_t tLib = logInfo ? clock_gettime_nsec_np(CLOCK_MONOTONIC_RAW) : 0;
+            if (!source) {
+                NSString *body=surfaceOnly ? bs_trace_surface_msl(motion) : bs_trace_ray_msl(motion);
+                source=[trace_source_prefix() stringByAppendingString:body];
+                options=trace_compile_options(generic,&mathMode,&mathFP,&optLevel);
+            }
+            id<MTLLibrary> lib=[device newLibraryWithSource:source options:options error:&failure];
+            if (!lib) {
+                bs_err_set_ns(err,cap,"compiling the specialized ray library",failure);
+                return nil;
+            }
+            if (logInfo) libMs=pso_ms_since(tLib);
+            slot->lib=lib;
+            if (slot->digest.hi==0 && slot->digest.lo==0)
+                slot->digest=source_digest(device,motion,surfaceOnly,mathMode,mathFP,optLevel,source);
+        }
+        id<MTLLibrary> lib=slot->lib;
+        id<MTLFunction> fn=[lib newFunctionWithName:@"trace_paths" constantValues:values error:&failure];
+        order=needOrder ? [lib newFunctionWithName:@"first_face"] : nil;
+        sphereFn=hasSpheres ? [lib newFunctionWithName:@"isect_sphere"] : nil;
+        uint32_t stripe=(uint32_t)((key.features ^ (key.features >> 32) ^ key.flags ^ (key.flags >> 32)) & 15u);
+        pso=fn && (!needOrder || order) &&
+            (!hasSpheres || sphereFn) ? build(device,fn,order,sphereFn,url,generic,stripe,libMs,&failure) : nil;
+    }
+    if (!pso) {
+        char ctx[96];
+        snprintf(ctx,sizeof(ctx),"specializing Scene3D trace_paths (features=0x%016llx flags=0x%016llx)",
+                 (unsigned long long)key.features,(unsigned long long)key.flags);
+        bs_err_set_ns(err,cap,ctx,failure);
         return nil;
     }
     if (pso.threadExecutionWidth!=32) {
@@ -514,6 +647,7 @@ BsTraceProgram *bs_trace_pipeline(const BsTrace *frame, char *err, size_t cap) {
     program.sphereIft=sphereTable;
     program.surfaceOnly=surfaceOnly;
     program.flatLoop=flatLoop;
+    program.splitTlas=splitTlas;
     int victim=0;
     uint64_t oldest=UINT64_MAX;
     for (int i=0;i<PipeCacheCap;++i) {

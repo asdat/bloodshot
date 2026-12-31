@@ -79,6 +79,7 @@ typedef struct {
     size_t l1;
     id<MTLBuffer> b2, b3;
     BsAccel walls;
+    const BsPlumeShadow *shadow;
     id<MTLTexture> __unsafe_unretained const *texs;
     NSUInteger ntex;
     NSArray<id<MTLTexture>> *texList;
@@ -107,7 +108,7 @@ NSString *bs_aether_vol_msl(void) {
 #embed "shaders/pathtrace_aether_packets.metal.inc"
     };
     static NSString *s;
-    if (!s) s = [@[bs_embed_msl(pyro, sizeof(pyro)), bs_embed_msl(sim, sizeof(sim)), bs_embed_msl(sim_flow, sizeof(sim_flow)), bs_embed_msl(refine, sizeof(refine)), @"#define AE_PREPASS 1", bs_trace_aether(), bs_trace_maps(), @"#undef AE_PREPASS",
+    if (!s) s = [@[bs_embed_msl(pyro, sizeof(pyro)), bs_embed_msl(sim, sizeof(sim)), bs_embed_msl(sim_flow, sizeof(sim_flow)), bs_embed_msl(refine, sizeof(refine)), @"#define AE_PREPASS 1", bs_trace_aether(), @"#undef AE_PREPASS",
                     bs_embed_msl(light, sizeof(light)), bs_embed_msl(exhaust, sizeof(exhaust)),
                     bs_embed_msl(packets, sizeof(packets)), bs_aether_r5_msl()] componentsJoinedByString:@"\n"];
     return s;
@@ -148,6 +149,7 @@ void bs_aether_forget(void) {
     ae_coupled_forget();
     bs_tex3_pool_clear(&g_aePool);
     bs_aether_r5_forget();
+    bs_plume_shadow_forget();
 }
 
 static bool ae_tex(id<MTLTexture> __strong *out, NSUInteger w, NSUInteger h, NSUInteger d,
@@ -201,7 +203,9 @@ static void ae_enc_dispatch(id<MTLComputeCommandEncoder> ce, const BsAeDispatchS
 static bool ae_dispatch(id<MTLCommandBuffer> cb, const BsAeDispatchSpec *sp, char *err, size_t cap) {
     id<MTLComputeCommandEncoder> ce = bs_metal_compute(cb, "AetherVol", err, cap);
     if (!ce) return false;
-    if (sp->walls) {
+    if (sp->shadow) {
+        bs_plume_shadow_bind(cb, ce, sp->shadow, sp->b3);
+    } else if (sp->walls) {
         bs_trace_accel_wait(cb, ce);
         [ce setAccelerationStructure:sp->walls atBufferIndex:4];
         [ce useResource:sp->walls usage:MTLResourceUsageRead];
@@ -239,7 +243,7 @@ static bool ae_copy3(id<MTLCommandBuffer> cb, id<MTLTexture> src, id<MTLTexture>
     return true;
 }
 
-bool bs_aether_init(id<MTLLibrary> lib, const BsFireBox *box, unsigned flags, unsigned mode,
+bool bs_aether_init(const BsFireBox *box, unsigned flags, unsigned mode,
                     bool hasMoving, bool hasSettle, bool hasVisc, char *err, size_t cap) {
     static NSString *const names[AePipeCount] = {
         @"ae_diverge_open", @"ae_solid_init", @"ae_solid_down", @"ae_mg_smooth", @"ae_mg_restrict",
@@ -253,8 +257,7 @@ bool bs_aether_init(id<MTLLibrary> lib, const BsFireBox *box, unsigned flags, un
         @"ae_visc_diffuse", @"ae_apply_moving_solids", @"ae_bake_wavelet", @"predict_fire"
     };
     if (!g_ae.pipes[AePredictFire] &&
-        !bs_metal_archive_library_pipelines(lib, bs_plume_library_digest(), "aether",
-                                            names, AePipeCount, 0.0, g_ae.pipes, err, cap)) {
+        !bs_plume_compile_pipelines("aether", names, AePipeCount, g_ae.pipes, err, cap)) {
         return false;
     }
     NSUInteger w = (NSUInteger)box->grid.x, h = (NSUInteger)box->grid.y, d = (NSUInteger)box->grid.z;
@@ -325,7 +328,7 @@ bool bs_aether_init(id<MTLLibrary> lib, const BsFireBox *box, unsigned flags, un
             if (waveChanged) g_ae.waveletBuilt = false;
         }
     }
-    if (!(flags & BsPlumeCoupled) && mode == BS_PLUME_RENDER_NEUMANN_P1 && !bs_aether_r5_init(lib, box, err, cap)) {
+    if (!(flags & BsPlumeCoupled) && mode == BS_PLUME_RENDER_NEUMANN_P1 && !bs_aether_r5_init(box, err, cap)) {
         bs_aether_forget();
         return false;
     }

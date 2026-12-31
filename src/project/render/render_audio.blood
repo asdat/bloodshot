@@ -86,19 +86,32 @@ priv fn proj_rf_continuous_audio_media(left: PJson, right: PJson, media: [ProjMe
     proj_rf_media_audio(media, pjson_get_str(left, "src") ?? "")
 }
 
-/// Collects coalesced `[end_frame, gain_db]` spans when a joined run varies in `gain_db`.
+/// Collects coalesced `[end_frame, gain_db, clip_at]` spans when a joined run varies in `gain_db`
+/// or contains any keyframed `gain_db` clip.
 priv fn joined_gain_spans(clips: [PJson], order: [u64], i: u64, j: u64, end: i64) -> Option<PJson> {
     let spans: Vec<PJson> = []
-    let prev = pjson_py_num(pjson_get(clips[order[i]], "gain_db") ?? PJson.Int(0)) ?? 0.0
+    let first = clips[order[i]]
+    let prev_val = pjson_get(first, "gain_db") ?? PJson.Int(0)
+    let prev_at = pjson_get_i64(first, "at") ?? 0
+    let prev_keyed = pjson_is_arr(prev_val)
+    let prev_num = if prev_keyed { 0.0 } else { pjson_py_num(prev_val) ?? 0.0 }
     for k in (i + 1)..j {
         let c = clips[order[k]]
-        let g = pjson_py_num(pjson_get(c, "gain_db") ?? PJson.Int(0)) ?? 0.0
-        if g == prev { continue }
-        spans.push(PJson.Arr([PJson.Int(pjson_get_i64(c, "at") ?? 0), PJson.Float(prev)]))
-        prev = g
+        let c_at = pjson_get_i64(c, "at") ?? 0
+        let g_val = pjson_get(c, "gain_db") ?? PJson.Int(0)
+        let g_keyed = pjson_is_arr(g_val)
+        let g_num = if g_keyed { 0.0 } else { pjson_py_num(g_val) ?? 0.0 }
+        if !prev_keyed && !g_keyed && g_num == prev_num { continue }
+        let stored = if prev_keyed { pjson_clone(prev_val) } else { PJson.Float(prev_num) }
+        spans.push(PJson.Arr([PJson.Int(c_at), move stored, PJson.Int(prev_at)]))
+        prev_val = move g_val
+        prev_at = c_at
+        prev_keyed = g_keyed
+        prev_num = g_num
     }
-    if spans.len() == 0 { return .None }
-    spans.push(PJson.Arr([PJson.Int(end), PJson.Float(prev)]))
+    if spans.len() == 0 && !prev_keyed { return .None }
+    let stored = if prev_keyed { pjson_clone(prev_val) } else { PJson.Float(prev_num) }
+    spans.push(PJson.Arr([PJson.Int(end), move stored, PJson.Int(prev_at)]))
     .Some(PJson.Arr(move spans))
 }
 
@@ -152,10 +165,9 @@ priv fn proj_rf_plan_clips(project: PJson, media: [ProjMediaMetadata], audio: bo
 
 /// Converts a frame index or fractional frame to a sample index (`frame * PROJ_RF_HZ / rate`, ties to even).
 priv fn proj_rf_sample_r(rate: Rational, frame: Rational) -> i64 fails { ProjError } {
-    let unit = try { rat_div(rat_from_i64(PROJ_RF_HZ), rate)? } catch {
-        RationalError { .. } => fail proj_failed("rational overflow")
-    }
-    let prod = try { rat_mul(frame, unit)? } catch {
+    let prod = try {
+        rat_mul(frame, rat_div(rat_from_i64(PROJ_RF_HZ), rate)?)?
+    } catch {
         RationalError { .. } => fail proj_failed("rational overflow")
     }
     rat_round(prod)
@@ -198,21 +210,13 @@ priv fn proj_rf_audio_seek(clip: PJson, item: ProjMediaMetadata, rate: Rational,
         source += begin - (pjson_get_i64(clip, "at") ?? 0)
     }
     let off = pjson_get_i64(clip, "audio_offset_samples") ?? 0
-    let sr = try { rat_div(rat_from_i64(source), rate)? } catch {
-        RationalError { .. } => fail proj_failed("rational overflow")
-    }
-    let off_r = try { rat_new(off, PROJ_RF_HZ)? } catch {
-        RationalError { .. } => fail proj_failed("rational overflow")
-    }
-    let sum0 = try { rat_add(sr, off_r)? } catch {
-        RationalError { .. } => fail proj_failed("rational overflow")
-    }
     let origin = media_video_start(item)
-    let sum = if rat_gt(origin, rat_zero()) {
-        try { rat_add(sum0, origin)? } catch {
-            RationalError { .. } => fail proj_failed("rational overflow")
-        }
-    } else { sum0 }
+    let sum = try {
+        let sum0 = rat_add(rat_div(rat_from_i64(source), rate)?, rat_new(off, PROJ_RF_HZ)?)?
+        if rat_gt(origin, rat_zero()) { rat_add(sum0, origin)? } else { sum0 }
+    } catch {
+        RationalError { .. } => fail proj_failed("rational overflow")
+    }
     let seek = proj_rf_seek(sum)?
     if sample_rate > 0 && sample_rate != PROJ_RF_HZ {
         let g = gcd_i64(gcd_i64(sample_rate, PROJ_RF_HZ).to_i64(), 1_000_000).to_i64()
@@ -267,23 +271,17 @@ priv fn proj_rf_tempo(speed_arg: Rational, samples_arg: i64) -> Vec<str> fails {
     out
 }
 
-/// Applies a uniform `gain_db` or sample-exact post-retime per-clip gains for a joined run.
+/// Applies a uniform or keyframed `gain_db`, or sample-exact post-retime per-clip gains for a joined run.
 priv fn append_gain_filter(mut filters: Vec<str>, clip: PJson, rate: Rational,
-    begin: i64, finish: i64, begin_s: i64) fails { ProjError } {
-    let items = pjson_arr_items(pjson_get(clip, "_gain_spans") ?? PJson.Null)
-    let cur = pjson_get_i64(clip, "at") ?? 0
-    let segs: Vec<(i64, i64, f64)> = []
-    for k in 0..items.len() {
-        let pair = pjson_arr_items(items[k])
-        let seg_end = pjson_as_i64(pair[0]) ?? cur
-        let lo = proj_rf_sample(rate, std.num.max(cur, begin))? - begin_s
-        let hi = proj_rf_sample(rate, std.num.min(seg_end, finish))? - begin_s
-        cur = seg_end
-        if hi > lo { segs.push((lo, hi, pjson_py_num(pair[1]) ?? 0.0)) }
-    }
-    if segs.len() <= 1 {
-        let gain = if segs.len() == 1 { segs[0].2 } else { pjson_py_num(pjson_get(clip, "gain_db") ?? PJson.Int(0)) ?? 0.0 }
-        if gain != 0.0 { filters.push("volume=${proj_py_float(gain)?}dB") }
+    begin: i64, finish: i64, begin_s: i64, mut envs: GainEnvelopeSink)
+    needs { std.sys.Fs } fails { ProjError } {
+    let segs = clip_gain_segments(clip, rate, begin, finish, begin_s)?
+    if segs.len() == 0 { return }
+    if segs.len() == 1 {
+        let frag = format_gain_segment_filter(
+            pjson_clone(segs[0].3), segs[0].2, rate, segs[0].0, segs[0].1, begin, mut envs,
+        )?
+        if frag.len() > 0 { filters.push(frag) }
         return
     }
     let tag = pjson_get_i64(clip, "_gain_tag") ?? 0
@@ -291,8 +289,14 @@ priv fn append_gain_filter(mut filters: Vec<str>, clip: PJson, rate: Rational,
     buf.push_str("asplit=${segs.len()}")
     for k in 0..segs.len() { buf.push_str("[rg${tag}_${k}]") }
     for k in 0..segs.len() {
-        let (lo, hi, gain) = segs[k]
-        let vol = if gain != 0.0 { ",volume=${proj_py_float(gain)?}dB" } else { "" }
+        let lo_abs = segs[k].0
+        let hi_abs = segs[k].1
+        let lo = lo_abs - begin_s
+        let hi = hi_abs - begin_s
+        let frag = format_gain_segment_filter(
+            pjson_clone(segs[k].3), segs[k].2, rate, lo_abs, hi_abs, begin, mut envs,
+        )?
+        let vol = if frag.len() > 0 { ",${frag}" } else { "" }
         buf.push_str(";[rg${tag}_${k}]atrim=start_sample=${lo}:end_sample=${hi},asetpts=PTS-STARTPTS${vol}[rs${tag}_${k}]")
     }
     buf.push_str(";")
@@ -302,32 +306,27 @@ priv fn append_gain_filter(mut filters: Vec<str>, clip: PJson, rate: Rational,
 }
 
 priv fn proj_rf_audio_controls_vec(mut filters: Vec<str>, clip: PJson, rate: Rational,
-    start: i64, begin: i64, finish: i64) -> str fails { ProjError } {
+    start: i64, begin: i64, finish: i64, mut envs: GainEnvelopeSink) -> str
+    needs { std.sys.Fs } fails { ProjError } {
     let begin_s = proj_rf_sample(rate, begin)?
     let delay = begin_s - proj_rf_sample(rate, start)?
-    append_gain_filter(mut filters, clip, rate, begin, finish, begin_s)?
+    append_gain_filter(mut filters, clip, rate, begin, finish, begin_s, mut envs)?
     let fade_in = pjson_get_i64(clip, "fade_in") ?? 0
     let fade_out = pjson_get_i64(clip, "fade_out") ?? 0
     if fade_in != 0 || fade_out != 0 {
         let at = pjson_get_i64(clip, "at") ?? 0
         let end = at + (pjson_get_i64(clip, "duration") ?? 0)
         filters.push("asetpts=N+${begin_s + 1}")
-        let left = at
-        let right = at + fade_in
-        if left != right {
-            let first = proj_rf_sample(rate, left)? + 1
-            let last = proj_rf_sample(rate, right)?
-            let steps0 = last - first
-            let steps = if steps0 < 1 { 1 } else { steps0 }
+        if fade_in != 0 {
+            let first = proj_rf_sample(rate, at)? + 1
+            let last = proj_rf_sample(rate, at + fade_in)?
+            let steps = std.num.max(1i64, last - first)
             filters.push("afade=t=in:ss=${first}:ns=${steps}:curve=qsin")
         }
-        left = end - fade_out
-        right = end
-        if left != right {
-            let first = proj_rf_sample(rate, left)? + 1
-            let last = proj_rf_sample(rate, right)?
-            let steps0 = last - first
-            let steps = if steps0 < 1 { 1 } else { steps0 }
+        if fade_out != 0 {
+            let first = proj_rf_sample(rate, end - fade_out)? + 1
+            let last = proj_rf_sample(rate, end)?
+            let steps = std.num.max(1i64, last - first)
             filters.push("afade=t=out:ss=${last - steps}:ns=${steps}:curve=qsin")
         }
         filters.push("asetpts=N")
@@ -338,20 +337,23 @@ priv fn proj_rf_audio_controls_vec(mut filters: Vec<str>, clip: PJson, rate: Rat
 
 /// Exact `render._audio_controls`: retime-independent gains, fades and sample delay.
 priv fn proj_rf_audio_controls(filters: [str], clip: PJson, rate: Rational, start: i64,
-    begin: i64) -> str fails { ProjError } {
+    begin: i64, finish: i64, mut envs: GainEnvelopeSink) -> str
+    needs { std.sys.Fs } fails { ProjError } {
     let f = Vec.with_capacity<str>(filters.len() + 8u64)
-    for i in 0..filters.len() { f.push(filters[i].clone()) }
-    proj_rf_audio_controls_vec(mut f, clip, rate, start, begin, begin)?
+    proj_rf_push_strs(mut f, filters)
+    proj_rf_audio_controls_vec(mut f, clip, rate, start, begin, finish, mut envs)?
 }
 
 /// Exact `render._audio`: one clip's complete audio filter chain, anchored at `origin` seconds.
 priv fn proj_rf_audio(clip: PJson, rate: Rational, speed: Rational, start: i64, begin: i64,
-    finish: i64, seek: i64, origin: Rational) -> str fails { ProjError } {
+    finish: i64, seek: i64, origin: Rational, mut envs: GainEnvelopeSink) -> str
+    needs { std.sys.Fs } fails { ProjError } {
     let at = pjson_get_i64(clip, "at") ?? 0
     let cin = pjson_get_i64(clip, "in") ?? 0
     let cdur = pjson_get_i64(clip, "duration") ?? 0
-    let elapsed0 = proj_rf_sample(rate, begin)? - proj_rf_sample(rate, at)?
-    let length = proj_rf_sample(rate, finish)? - proj_rf_sample(rate, begin)?
+    let begin_s = proj_rf_sample(rate, begin)?
+    let elapsed0 = begin_s - proj_rf_sample(rate, at)?
+    let length = proj_rf_sample(rate, finish)? - begin_s
     let cin_r = if rat_gt(origin, rat_zero()) {
         try { rat_add(rat_from_i64(cin), rat_mul(origin, rate)?)? } catch {
             RationalError { .. } => fail proj_failed("rational overflow")
@@ -398,7 +400,7 @@ priv fn proj_rf_audio(clip: PJson, rate: Rational, speed: Rational, start: i64, 
     }
     filters.push("atrim=start_sample=${elapsed}:end_sample=${elapsed + length}")
     if elapsed != 0 { filters.push("asetpts=PTS-STARTPTS") }
-    proj_rf_audio_controls_vec(mut filters, clip, rate, start, begin, finish)?
+    proj_rf_audio_controls_vec(mut filters, clip, rate, start, begin, finish, mut envs)?
 }
 
 /// Exact `render._input`: input options for one source clip.
@@ -457,12 +459,7 @@ priv fn proj_rf_is_identifier(s: str) -> bool {
 
 priv fn proj_rf_diag_detail(lines: [str]) -> str {
     let start: u64 = if lines.len() > 16u64 { lines.len() - 16u64 } else { 0u64 }
-    let out = std.bytes.Bytes.new()
-    for i in start..lines.len() {
-        if i > start { out.push_str("\n") }
-        out.push_str(lines[i].clone())
-    }
-    out.to_str() ?? ""
+    proj_rf_join(lines[start..lines.len()], "\n")
 }
 
 priv fn ffmpeg_io_failure(kind: std.sys.IoKind, path: str) -> ProjRfRunOutcome {
@@ -606,7 +603,7 @@ priv fn spill_filter_complex_args(args: [str], stage_parent: str) -> (Vec<str>, 
     needs { std.sys.Fs, std.sys.Process } fails { ProjError } {
     if !has_oversized_filter_complex(args) {
         let copy: Vec<str> = Vec.with_capacity(args.len())
-        for i in 0..args.len() { copy.push(args[i].clone()) }
+        proj_rf_push_strs(mut copy, args)
         return (copy, .None)
     }
     let flag = probe_filter_complex_file_flag()?
@@ -660,48 +657,4 @@ priv fn proj_rf_run(args: [str], total: i64, progress: bool, stage_parent: str)
     needs { std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { ProjError } {
     let outcome = run_ffmpeg_with_spilled_graph(args, total, stage_parent, progress)?
     proj_rf_finish_run(outcome, total, progress)?
-}
-
-/// Exact `render._encoding`: container/encoder arguments for one FFmpeg output.
-priv fn proj_rf_encoding(codec: str, audio: bool, quality: i64, keyframes: i64)
-    -> Vec<str> fails { ProjError } {
-    let out: Vec<str> = []
-    if codec == "png" {
-        proj_rf_push_strs(mut out,
-            ["-c:v", "png", "-pix_fmt", "rgb24", "-frames:v", "1", "-f", "image2pipe"])
-        return out
-    }
-    if codec == "h264" || codec == "hevc" {
-        let encoder = if codec == "h264" { "libx264" } else { "libx265" }
-        proj_rf_push_strs(mut out,
-            ["-c:v", encoder, "-preset", "veryfast", "-crf", "${quality}"])
-        if codec == "hevc" {
-            proj_rf_push_strs(mut out, [
-                "-x265-params",
-                "log-level=error:colorprim=bt709:transfer=bt709:colormatrix=bt709:range=limited",
-            ])
-        }
-    } else if codec == "h264_videotoolbox" || codec == "hevc_videotoolbox" {
-        let qv = 100i64 - std.f64.round_ties_even(90.0 * quality.to_f64() / 51.0).to_i64()
-        proj_rf_push_strs(mut out, ["-c:v", codec.clone(), "-q:v", "${qv}"])
-    } else if codec == "prores" {
-        proj_rf_push_strs(mut out, ["-c:v", "prores_ks", "-profile:v", "3"])
-    } else {
-        fail proj_failed("unsupported render codec: ${codec}")
-    }
-    if keyframes != 0 { proj_rf_push_strs(mut out, ["-g", "${keyframes}"]) }
-    if codec.starts_with("hevc") { proj_rf_push_strs(mut out, ["-tag:v", "hvc1"]) }
-    if codec == "prores" { proj_rf_push_strs(mut out, ["-pix_fmt", "yuv422p10le"]) }
-    else { proj_rf_push_strs(mut out, ["-pix_fmt", "yuv420p"]) }
-    proj_rf_push_strs(mut out, [
-        "-color_range", "tv", "-color_primaries", "bt709",
-        "-color_trc", "bt709", "-colorspace", "bt709",
-    ])
-    if audio {
-        if codec == "prores" { proj_rf_push_strs(mut out, ["-c:a", "pcm_s24le"]) }
-        else { proj_rf_push_strs(mut out, ["-c:a", "aac", "-b:a", "256k"]) }
-    }
-    proj_rf_push_strs(mut out,
-        ["-movie_timescale", "${PROJ_RF_HZ}", "-movflags", "+faststart+write_colr"])
-    out
 }

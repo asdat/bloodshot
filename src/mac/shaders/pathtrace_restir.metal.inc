@@ -45,10 +45,13 @@ Direct proposal(device const Object *objects,device const MapBank &bank,constant
         float pick=(u.z-cam.env.w)/rest;
         uint j=0;
         float p_sel=0;
+        uint lightCount=uint(cam.limits.y);
         if (use_light_tree(bank)) {
             if (!light_tree_sample(bank,objects,pos,light_tree_normal(m),pick,j,p_sel)) return dark;
+        } else if (has_small_light_pick && lightCount>1u && lightCount<=kSmallLightPickMax) {
+            if (!small_light_sample(objects,lightCount,pos,light_tree_normal(m),pick,j,p_sel)) return dark;
         } else {
-            uint lo=0, hi=uint(cam.limits.y)-1;
+            uint lo=0, hi=lightCount-1;
             while (lo<hi) {
                 uint mid=(lo+hi)>>1;
                 if (pick>=objects[mid].nz.w) lo=mid+1;
@@ -75,7 +78,7 @@ Direct proposal(device const Object *objects,device const MapBank &bank,constant
             dist=z-sqrt(max(0.f,z*z-d2+sq(lamp.x.x)));
             flux=stellar_flux(lamp,normalize(l*dist-to),l);
             star=int(j);
-        } else if (lamp.finish.w==8) {
+        } else if (has_point_lights && lamp.finish.w==8) {
             float3 src=light_origin(m,pos,lamp.origin.xyz-pos);
             float d2=0, gain=1.f;
             if (lamp.lamp.z>0.f) {
@@ -92,7 +95,7 @@ Direct proposal(device const Object *objects,device const MapBank &bank,constant
             pl=p_sel;
             ignore=uint(lamp.cone.w);
             last=true; // A point has no competing BSDF sample.
-        } else if (lamp.finish.w==6) {
+        } else if (has_dir_lights && lamp.finish.w==6) {
             float height=max(0.f,1-lamp.cone.x);
             l=cone_direction(-lamp.z.xyz,height,u.xy);
             dist=1e5f;
@@ -108,14 +111,19 @@ Direct proposal(device const Object *objects,device const MapBank &bank,constant
         } else {
             float2 uv=sample_panel(lamp,u.xy);
             float3 point=lamp.origin.xyz+uv.x*lamp.x.xyz+uv.y*lamp.y.xyz;
-            float3 delta=point-light_origin(m,pos,point-pos);
+            float3 src=light_origin(m,pos,point-pos);
+            // Offset the panel endpoint along its geometric normal toward src so
+            // grazing shadow rays cannot self-intersect the tilted emitter under
+            // 1-ULP instance-transform rounding (matching the shading-side offset).
+            float3 ln=normalize(cross(lamp.x.xyz,lamp.y.xyz));
+            float3 delta=ray_origin(point,dot(ln,src-point)>=0.f ? ln : -ln)-src;
             float d2=dot(delta,delta);
             if (d2<=0) return dark;
             dist=sqrt(d2);
             l=delta/dist;
             if (!receives(m,l)) return dark;
             flux=emitted(lamp,point,-l,bank,m.footprint/dist);
-            pl=use_light_tree(bank) ? light_pdf_with_pmf(lamp,point,l,d2,p_sel) : light_pdf(lamp,point,l,d2);
+            pl=light_pdf_with_pmf(lamp,point,l,d2,p_sel);
             specularScale=lamp_specular_scale(lamp);
             ignore=lamp_ignore(lamp);
             if (lamp_is_hidden_field(lamp)) last=true; // no competing aperture
@@ -150,11 +158,11 @@ float target(Direct d) {
 // that depth without committing a hit (which could prune the other candidate).
 // The narrow ray interval limits traversal only: never merge distinct depths.
 auto guide_hit(Pinhole scene,
-        device const Object *objects, float3 eye, float3 d, bool temporal, uint mask) {
+        device const Object *objects, float3 eye, float3 d, bool temporal, uint mask, float tMin=0.f) {
     PinholeQuery test;
     test.assume_geometry_type(geometry_type::triangle);
-    auto hit=visible_hit(test,ray(eye,d,0.f,INFINITY),scene,mask,.5f);
-#if MOVING == 2
+    auto hit=visible_hit(test,ray(eye,d,tMin,INFINITY),scene,mask,.5f);
+#if DEFORMING
     (void)objects; (void)temporal;
     return hit;
 #else
@@ -163,7 +171,7 @@ auto guide_hit(Pinhole scene,
     params.assume_geometry_type(geometry_type::triangle);
     params.force_opacity(forced_opacity::non_opaque);
     float delta=hit.distance*0x1p-18f;
-    ray slab(eye,d,max(0.f,hit.distance-delta),hit.distance+delta);
+    ray slab(eye,d,max(tMin,hit.distance-delta),hit.distance+delta);
     intersection_query<triangle_data,instancing> q(slab,scene.tree,mask,params);
     while (q.next()) {
         if (q.get_candidate_triangle_distance()!=hit.distance) continue;
@@ -234,7 +242,7 @@ VirtualGuide virtual_guide(Pinhole scene,device const Object *objects,
             d=reflect(d,n);
             mask=reflected_visibility(o);
         }
-        p=ray_origin(p,dot(n,d)<0 ? -s.geometric : s.geometric);
+        p=ray_origin_err(p,dot(n,d)<0 ? -s.geometric : s.geometric,s.err);
         auto hit=guide_hit(scene,objects,p,d,true,mask);
         if (hit.type==intersection_type::none) {
             // At infinity only rotation matters. Reserve a distinct key and
@@ -252,7 +260,7 @@ VirtualGuide virtual_guide(Pinhole scene,device const Object *objects,
         float2 bc=hit.triangle_barycentric_coord;
         if (target.medium.w<=1 || target.lamp.w<=.5f) {
             float3 a=mesh[tri[0]].p, b=mesh[tri[1]].p, c=mesh[tri[2]].p;
-#if MOVING == 2
+#if DEFORMING
             if (target.span.y & kBsTwoPoses) {
                 device const Vertex *end=mesh+(target.span.y & kBsCountMask);
                 a=mix(a,float3(end[tri[0]].p),.5f);
@@ -289,8 +297,12 @@ bool gradient_visible(Pinhole scene,float3 p,float3 l,float dist,int star) {
     query.assume_geometry_type(geometry_type::triangle);
     query.accept_any_intersection(!has_alpha && star<0);
     auto hit=visible_hit(query,ray(p,l,0.f,star<0 ? before_light(dist) : INFINITY),scene,2u,.5f,star<0);
-    return star<0 ? hit.type==intersection_type::none :
-           hit.type!=intersection_type::none && hit.instance_id==uint(star);
+    if (star<0) return !confirm_any_hit(query,ray(p,l,0.f,before_light(dist)),scene,2u,.5f,hit);
+    if (hit.type==intersection_type::triangle &&
+        tri_hit_behind(scene.objects[hit.instance_id],scene.coverage.vertices,
+                       scene.coverage.indices,hit.primitive_id,p,l,.5f))
+        hit=forward_visible_hit(query,ray(p,l,0.f,INFINITY),scene,2u,.5f);
+    return hit.type!=intersection_type::none && hit.instance_id==uint(star);
 }
 float direct_gradient(Pinhole scene,device const Object *objects,
                       device const MapBank &bank,constant Camera &cam,Dome env,device const float *cdf,
@@ -309,6 +321,30 @@ float direct_gradient(Pinhole scene,device const Object *objects,
         }
     }
     return y*cam.quality.w;
+}
+// Primary Air3D depth through Scene3D.pane (keeps anchor/normal/DI on the pane;
+// 64 faces match pass_panes' 32-slab cap). Follows dominant reflection; stops when opaque.
+float pane_air_depth(Pinhole scene,device const Object *objects,device const MapBank &bank,
+                     float3 ro,float3 rd,float cosFwd,uint inst,float t,float pitch) {
+    float walked=0.f, thru=1.f;
+    uint mask=1u;
+    [[unroll(1)]] for (uint i=0;i<64u && objects[inst].finish.w==-4.f;++i) {
+        device const Object &po=objects[inst];
+        float ci=-dot(rd,po.z.xyz), tMin=past_pane(t);
+        if (ci>0.f) {
+            PanePower pp=plate_response(po,saturate(ci));
+            float clean=po.lamp.x>0.f ? pane_clean(po,bank,ro+rd*t,saturate(ci),(walked+t)*pitch) : 1.f;
+            float T=peak(pp.tau)*clean, R=peak(pp.rho)*clean;
+            if (R>T && R>max(0.f,1.f-T-R)) {
+                ro=ray_origin(ro+rd*t,po.z.xyz); rd=reflect(rd,po.z.xyz);
+                walked+=t; thru*=R; mask=7u; tMin=0.f;
+            } else if ((thru*=T)<0.01f) break;
+        }
+        auto h=guide_hit(scene,objects,ro,rd,true,mask,tMin);
+        if (h.type==intersection_type::none) return 60000.f;
+        inst=h.instance_id; t=h.distance;
+    }
+    return clamp((walked+t)*cosFwd,0.f,65000.f);
 }
 // Independent per-pixel streams. The floor on the target preserves support
 // across grazing horizons. W=sum(target)/(candidateCount*selectedTarget).
@@ -369,7 +405,7 @@ kernel void seed_di(PinholeTree tree [[buffer(0)]],device const Vertex *vertices
             anchor.write(float4(prim,bc.x,bc.y,float(hit.instance_id+1)),pixel);
         } else {
             float3 a=mesh[tri[0]].p, b=mesh[tri[1]].p, c=mesh[tri[2]].p;
-#if MOVING == 2
+#if DEFORMING
             if (o.span.y & kBsTwoPoses) {
                 device const Vertex *end=mesh+(o.span.y & kBsCountMask);
                 a=mix(a,float3(end[tri[0]].p),.5f);
@@ -384,7 +420,10 @@ kernel void seed_di(PinholeTree tree [[buffer(0)]],device const Vertex *vertices
         endpoint.write(float4(path.point,path.distance),pixel);
         signature.write(uint4(path.tag,path.object,0,0),pixel);
         hitDistance.write(float4(path.length),pixel);
-        center.write(half4(float4(surf.frame.n,hit.distance*dot(d,lens.fwd))),pixel);
+        float cosFwd=dot(d,lens.fwd), z=hit.distance*cosFwd;
+        if (has_panes && has_volumetrics && o.finish.w==-4.f && cam.air.x+cam.air.y>0.f)
+            z=pane_air_depth(scene,objects,bank,lens.eye,d,cosFwd,hit.instance_id,hit.distance,2*lens.slope/size.y);
+        center.write(half4(float4(surf.frame.n,z)),pixel);
     }
     if (o.medium.w>1 || o.finish.w>0 || (has_holdout && is_holdout(o))) {
         if (predict) reference.write(float4(0),cell);
@@ -404,7 +443,7 @@ kernel void seed_di(PinholeTree tree [[buffer(0)]],device const Vertex *vertices
     Lobes m=finish(surf,o,-d,bank);
     float3 rawPos=hit.type==intersection_type::triangle ? triangle_hit_pos(o,mesh,tri,bc,.5f) : lens.eye+d*hit.distance;
     if (cam.grid.w>0 && m.ps>0) m.ps=mix(m.ps,1-m.pc,probe_weight(cam,rawPos,surf.frame.n));
-    float3 pos=is_fiber(m) ? rawPos : ray_origin(rawPos,surf.geometric);
+    float3 pos=is_fiber(m) ? rawPos : ray_origin_err(rawPos,surf.geometric,surf.err);
     uint probeKey=hash32(o.label.x^o.label.y);
     uint current=hash32(frame^probeKey), previous=hash32((frame-1u)^probeKey);
     if (predict) reference.write(float4(direct_gradient(scene,objects,bank,cam,env,cdf,pos,-d,m,current)),cell);
@@ -617,7 +656,7 @@ Response direct_light(World scene,device const Object *objects,device const MapB
     if (peak(filter)==0) return none;
     float corona=(has_stars && pick.star>=0) ? photosphere_T(objects[pick.star],cam,pos,pick.dir,starDist,airKey+4) : 1.f;
     // A BSDF continuation ray stops on an ignored shadow_group occluder, so NEE owns the full weight.
-    if (skipped && !pick.alone) {
+    if (has_shadow_groups && skipped && !pick.alone) {
         if (pick.diff_w>1e-12f) pick.f.diffuse/=pick.diff_w;
         if (pick.mis_w>1e-12f) pick.f.gloss/=pick.mis_w;
     }

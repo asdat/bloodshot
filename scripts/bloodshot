@@ -18,6 +18,7 @@
 #   ./scripts/bloodshot render <example> [out.mp4] [extra flags...]
 #   ./scripts/bloodshot lab <a.mp4> <b.mp4> <out.mp4>
 #   ./scripts/bloodshot frames <movie.mp4> --at f180 --out frame.png [--json]
+#   ./scripts/bloodshot audio <input> --out <file.wav> [--stream N] [--from T] [--to T] [--rate HZ] [--mono]
 #   ./scripts/bloodshot sync
 #
 # On Windows, scripts\bloodshot.cmd is the entry point: it finds Git Bash and runs this same
@@ -159,9 +160,11 @@ case "$cmd" in
     run_track "$@"
     ;;
   load)
+    require_pkg
     (cd "$ROOT" && lock_compiler && "$BLOOD" load .)
     ;;
   edit)
+    require_pkg
     (cd "$ROOT" && lock_compiler && "$BLOOD" edit "$@")
     ;;
   lint)
@@ -204,6 +207,7 @@ case "$cmd" in
     check_sizes_and_hygiene
     ;;
   check)
+    require_pkg
     # The one gate: the examples layout, load and type-check, the strict batch DAG (tests
     # included), lint with no finding but intentional library API, the engine and Obj-C
     # file-size budgets, then every test.
@@ -302,6 +306,10 @@ case "$cmd" in
   inspect|frame)
     run_inspect_or_frame "$@"
     ;;
+  audio)
+    build_if_needed src/cli/audio.blood "$ROOT/target/.bin"
+    exec "$EXAMPLE_BIN" "$@"
+    ;;
   qa)
     build_if_needed src/cli/qa.blood "$ROOT/target/.bin"
     exec "$EXAMPLE_BIN" "$@"
@@ -322,6 +330,10 @@ case "$cmd" in
     build_if_needed src/cli/sky_meter.blood "$ROOT/target/.bin"
     "$EXAMPLE_BIN" "$@"
     ;;
+  movie)
+    build_if_needed src/cli/movie.blood "$ROOT/target/.bin"
+    exec "$EXAMPLE_BIN" "$@"
+    ;;
   scout)
     ex="${1:-}"
     shift || true
@@ -338,6 +350,7 @@ case "$cmd" in
     run_beats "$@"
     ;;
   golden)
+    if [[ "${1:-}" != --help && "${1:-}" != -h ]]; then require_pkg; fi
     run_golden "$@"
     ;;
   render)
@@ -407,6 +420,7 @@ Studio
   ./scripts/bloodshot frames cut.mp4 --at f34 --out still.png [--json]  Full-size movie frame
   ./scripts/bloodshot sheet [args...]             Build labeled contact sheets from PNGs or frame folders
   ./scripts/bloodshot image <crop|grid|probe|exr2png|deflicker|flash-limit> [args...]  Offline image inspection and utilities
+  ./scripts/bloodshot audio talk.mp4 --from 60s --to 120s --rate 16000 --mono --out talk.wav  Extract audio to WAV (JSON)
   ./scripts/bloodshot qa [args...]                Photosensitivity, picture-health and audio QA (JSON)
   ./scripts/bloodshot probe [--json] [--section NAME]  Inspect engine limits, materials, transfer and camera
   ./scripts/bloodshot frames cut.mp4 --at 0,34,90 --out picks.png --json  Labeled contact sheet
@@ -415,6 +429,7 @@ Studio
   ./scripts/bloodshot review a.json --compare b.json --around @cut --out pair.png --json  Match project frames
   ./scripts/bloodshot review a.json --frames 25,90,125 --crop 640,320,400,300 --out detail.png  Full-size details
   ./scripts/bloodshot review a.json --compare b.json --changes --out changes.png --json  Sample edited ranges
+  ./scripts/bloodshot movie <trim|join> [args...]  Trim or join MP4/MOV movies without re-encoding
   ./scripts/bloodshot sync                        Sync the 15 upstream packages under pkg/ and .blood/std-store
 
 USAGE

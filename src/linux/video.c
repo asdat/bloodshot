@@ -28,6 +28,7 @@ extern uint64_t blood_linux_image(uint64_t, uint64_t, const uint8_t *, uint64_t,
 #endif
 #include "../gpu/color_transfer_abi.h"
 #include "../take_ipc.h"
+#include "rows.h"
 #include "video_bind_cache.h"
 #include "video_color.h"
 extern uint64_t bloodshot_canvas_4x_image(uint64_t, uint32_t,
@@ -52,6 +53,7 @@ typedef struct {
   struct SwsContext *convert;
   bool drain, inter, reversing, bad_trc;
   Stamp *index;
+  char *path;
   uint8_t *pixels, *rgba;
   uint64_t reader_id, next_gen, frame_gen, rgba_gen;
   uint32_t rgba_turn;
@@ -86,6 +88,7 @@ static void release(Movie *m) {
 #endif
   sws_freeContext(m->convert);
   free(m->index);
+  free(m->path);
   free(m->rgba);
   av_free(m->pixels);
   *m = (Movie){0};
@@ -94,6 +97,14 @@ void bloodshot_video_close(uint64_t id) {
   Movie *m = lookup(id);
   if (m)
     release(m);
+}
+uint64_t bloodshot_video_slot_path(uint32_t slot, uint8_t *out, uint64_t cap) {
+  if (slot >= (uint32_t)SLOTS || !movies[slot].id || !movies[slot].path)
+    return 0;
+  size_t len = strlen(movies[slot].path);
+  if (len && out && cap >= (uint64_t)len)
+    memcpy(out, movies[slot].path, len);
+  return (uint64_t)len;
 }
 static int order(const void *a, const void *b) {
   int64_t x = ((const Stamp *)a)->pts, y = ((const Stamp *)b)->pts;
@@ -149,100 +160,7 @@ static bool open_take(Movie *m, const char *path, uint64_t *meta) {
   return true;
 }
 
-// Exact floor(a * b / c) checked against INT64_MAX using only 64-bit arithmetic
-// and libavutil so Windows lld-link never references __divti3 or compiler-rt.
-static bool rescale_floor_i64(int64_t a, int64_t b, int64_t c, int64_t *out) {
-  if (a < 0 || b <= 0 || c <= 0)
-    return false;
-  // floor(a * b / c) <= INT64_MAX iff a * b < 2^63 * c.
-  uint64_t ua = (uint64_t)a, ub = (uint64_t)b, uc = (uint64_t)c;
-  uint64_t a0 = ua & 0xffffffffu, a1 = ua >> 32;
-  uint64_t b0 = ub & 0xffffffffu, b1 = ub >> 32;
-  uint64_t p00 = a0 * b0, p01 = a0 * b1, p10 = a1 * b0, p11 = a1 * b1;
-  uint64_t mid = (p00 >> 32) + (p01 & 0xffffffffu) + (p10 & 0xffffffffu);
-  uint64_t hi = p11 + (p01 >> 32) + (p10 >> 32) + (mid >> 32);
-  uint64_t lo = (p00 & 0xffffffffu) | (mid << 32);
-  uint64_t lim_hi = uc >> 1, lim_lo = uc << 63;
-  if (hi > lim_hi || (hi == lim_hi && lo >= lim_lo))
-    return false;
-  int64_t v = av_rescale_rnd(a, b, c, AV_ROUND_DOWN);
-  if (v < 0)
-    return false;
-  *out = v;
-  return true;
-}
-
-static bool ticks_to_ns(int64_t ticks, AVRational tb, uint64_t *out) {
-  if (ticks < 0 || tb.num <= 0 || tb.den <= 0)
-    return false;
-  int64_t v = 0;
-  if (!rescale_floor_i64(ticks, (int64_t)tb.num * 1000000000, tb.den, &v))
-    return false;
-  *out = (uint64_t)v;
-  return true;
-}
-
-static int64_t rate_step_ticks(AVRational rate, AVRational tb) {
-  if (rate.num <= 0 || rate.den <= 0 || tb.num <= 0 || tb.den <= 0)
-    return 0;
-  int64_t num = (int64_t)rate.den * tb.den;
-  int64_t den = (int64_t)rate.num * tb.num;
-  return num / den;
-}
-
-// FFmpeg's MOV demuxer derives s->duration from DTS (stts), which can lag the
-// final PTS when a VFR stream with B-frames ends on a wide step. On fragmented
-// files with sidx, it also sets s->duration to earliest_presentation_time plus
-// subsegment durations, leaving a positive initial PTS in the duration after
-// open_movie rebases timestamps to index[0].pts. Keep s->duration verbatim when
-// it clears the last visible frame (and, for fragmented streams starting above
-// PTS 0, does not exceed the rebased packet presentation end); otherwise derive
-// the presentation end from the last frame's packet duration (falling back to
-// single-stream container duration, previous step, or stream frame rate only
-// when the packet duration is unknown).
-static bool resolve_duration(const Movie *m, const AVStream *s,
-                             int64_t last_pkt_dur, bool fragmented,
-                             int64_t *dur_ticks, uint64_t *dur_ns) {
-  uint64_t last_ns = m->index[m->count - 1].ns;
-  int64_t last_span = m->index[m->count - 1].pts - m->index[0].pts;
-  bool sidx_shifted = fragmented && m->index[0].pts > 0 && last_pkt_dur > 0 &&
-                      last_pkt_dur <= INT64_MAX - last_span &&
-                      s->duration > last_span + last_pkt_dur;
-  if (s->duration > 0 && !sidx_shifted) {
-    uint64_t ns = 0;
-    if (!ticks_to_ns(s->duration, s->time_base, &ns))
-      return false;
-    if (ns > last_ns) {
-      *dur_ticks = s->duration;
-      *dur_ns = ns;
-      return true;
-    }
-  }
-  int64_t tail = last_pkt_dur > 0 ? last_pkt_dur : 0;
-  if (tail <= 0 && m->input->nb_streams == 1 && m->input->duration > 0) {
-    int64_t fmt_ticks = 0;
-    if (rescale_floor_i64(m->input->duration, s->time_base.den,
-                          (int64_t)AV_TIME_BASE * s->time_base.num,
-                          &fmt_ticks) &&
-        fmt_ticks > last_span)
-      tail = fmt_ticks - last_span;
-  }
-  if (tail <= 0 && m->count > 1)
-    tail = m->index[m->count - 1].pts - m->index[m->count - 2].pts;
-  if (tail <= 0)
-    tail = rate_step_ticks(s->avg_frame_rate, s->time_base);
-  if (tail <= 0)
-    tail = rate_step_ticks(s->r_frame_rate, s->time_base);
-  if (tail <= 0 || tail > INT64_MAX - last_span)
-    return false;
-  int64_t total = last_span + tail;
-  uint64_t ns = 0;
-  if (!ticks_to_ns(total, s->time_base, &ns) || ns <= last_ns)
-    return false;
-  *dur_ticks = total;
-  *dur_ns = ns;
-  return true;
-}
+#include "video_time.h"
 
 static bool open_movie(Movie *m, const char *path, uint64_t *meta) {
   if (!strncmp(path, BS_TAKE_PREFIX, sizeof(BS_TAKE_PREFIX)-1))
@@ -310,7 +228,8 @@ static bool open_movie(Movie *m, const char *path, uint64_t *meta) {
   if (!m->index || !m->packet || !m->decoder || !m->frame ||
       avcodec_parameters_to_context(m->decoder, p) < 0)
     return false;
-  m->decoder->thread_count = 2;
+  unsigned cpus = bs_rows_cpus();
+  m->decoder->thread_count = (int)(cpus > 8u ? 8u : cpus);
   if (avcodec_open2(m->decoder, codec, NULL) < 0)
     return false;
   for (unsigned i = 0; i < m->input->nb_streams; i++)
@@ -419,6 +338,14 @@ uint64_t bloodshot_video_open_slice(const uint8_t *path, uint64_t len,
       release(m);
       return bs_linux_error("cannot index local MOV or MP4 video");
     }
+    if (!m->take) {
+      m->path = malloc((size_t)len + 1);
+      if (!m->path) {
+        release(m);
+        return bs_linux_error("out of memory");
+      }
+      memcpy(m->path, name, (size_t)len + 1);
+    }
     m->id = ++serial * SLOTS + i;
     m->reader_id = bs_video_next_reader_id();
     return m->id;
@@ -479,6 +406,7 @@ static bool decode(Movie *m, unsigned i) {
     if (m->drain)
       while (avcodec_receive_frame(m->decoder, m->frame) == 0)
         av_frame_unref(m->frame);
+    m->decoder->skip_frame = AVDISCARD_DEFAULT;
     avcodec_flush_buffers(m->decoder);
     while (avcodec_receive_frame(m->decoder, m->frame) == 0)
       av_frame_unref(m->frame);
@@ -508,6 +436,7 @@ static bool decode(Movie *m, unsigned i) {
       int ret = av_read_frame(m->input, p);
       if (ret == AVERROR_EOF) {
         m->drain = true;
+        m->decoder->skip_frame = AVDISCARD_DEFAULT;
         if (avcodec_send_packet(m->decoder, NULL) < 0)
           return false;
         break;
@@ -515,8 +444,19 @@ static bool decode(Movie *m, unsigned i) {
       if (ret < 0)
         return false;
       bool take = p->stream_index == m->stream;
-      if (take)
+      if (take) {
+        // Skip disposable non-reference frames strictly before the target PTS
+        // unless reverse-scrub prefetch wants to populate the backstep ring.
+        // Restrict to H.264, where nal_ref_idc == 0 is never referenced; HEVC
+        // and VVC *_N pictures can still be referenced by higher sublayers.
+        bool keep_all = ring.owner == m->id && ring.reverse && m->reversing;
+        bool can_skip = m->decoder->codec_id == AV_CODEC_ID_H264;
+        m->decoder->skip_frame =
+            (can_skip && !keep_all && p->pts != AV_NOPTS_VALUE && p->pts < pts)
+                ? AVDISCARD_NONREF
+                : AVDISCARD_DEFAULT;
         ret = avcodec_send_packet(m->decoder, p);
+      }
       av_packet_unref(p);
       if (ret < 0)
         return false;

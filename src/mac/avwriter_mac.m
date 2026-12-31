@@ -18,6 +18,7 @@
 
 #import <VideoToolbox/VideoToolbox.h>
 
+#include <dispatch/dispatch.h>
 #include <math.h>
 #include <stdlib.h>
 #include <string.h>
@@ -152,13 +153,27 @@ static uint64_t av_open_spec(const BsAvOpenSpec *spec) {
             comp[AVVideoAllowFrameReorderingKey] = spec->as_piece ? @NO : @YES;  // booleans: an int 0 is ignored
         }
 
+        // film_420, film_444, and BGRA8 encode IEC 61966-2-1 sRGB codes (not Rec.709 OETF).
+        // Tag >8-bit tracks (HEVC Main10, including preview pieces, and ProRes 4444) as
+        // IEC_sRGB so deep-canvas 64RGBALE readback (video_bind_deep) applies the sRGB EOTF
+        // instead of film_from_709. Keep 8-bit H.264/HEVC on ITU_R_709_2 for rolls join and
+        // 8-bit FFmpeg tag parity.
+        NSString *transfer = AVVideoTransferFunction_ITU_R_709_2;
+        bool srgb_transfer = false;
+        if (spec->output == BS_OUT_420_10 || is_prores) {
+            if (@available(macOS 15.0, *)) {
+                transfer = AVVideoTransferFunction_IEC_sRGB;
+                srgb_transfer = true;
+            }
+        }
+
         NSDictionary *vsettings = @{
             AVVideoCodecKey: codec,
             AVVideoWidthKey: @(spec->width),
             AVVideoHeightKey: @(spec->height),
             AVVideoColorPropertiesKey: @{
                 AVVideoColorPrimariesKey: AVVideoColorPrimaries_ITU_R_709_2,
-                AVVideoTransferFunctionKey: AVVideoTransferFunction_ITU_R_709_2,
+                AVVideoTransferFunctionKey: transfer,
                 AVVideoYCbCrMatrixKey: AVVideoYCbCrMatrix_ITU_R_709_2,
             },
             AVVideoCompressionPropertiesKey: comp,
@@ -217,7 +232,7 @@ static uint64_t av_open_spec(const BsAvOpenSpec *spec) {
                 bs_av_set_error("audio path is not valid UTF-8");
                 return 0uLL;
             }
-            ainput = bs_av_audio_add_input(writer, audio_path);
+            ainput = bs_av_audio_add_input(writer, audio_path, is_prores);
             if (!ainput) return 0uLL;
         }
 
@@ -247,6 +262,7 @@ static uint64_t av_open_spec(const BsAvOpenSpec *spec) {
         s->height = spec->height;
         s->fps = spec->fps;
         s->straight_alpha = spec->transparent;
+        s->srgb_transfer = srgb_transfer;
         s->output = spec->output;
         s->io_queue = io_q;
         s->timeout_ns = timeout_ns;
@@ -463,10 +479,11 @@ const uint8_t *bs_av_straight_lut(void) {
     return lut;
 }
 
-void bs_av_attach_bt709(CVPixelBufferRef pb) {
+void bs_av_attach_bt709(CVPixelBufferRef pb, bool srgb_transfer) {
     CVBufferSetAttachment(pb, kCVImageBufferColorPrimariesKey, kCVImageBufferColorPrimaries_ITU_R_709_2, kCVAttachmentMode_ShouldPropagate);
     CVBufferSetAttachment(pb, kCVImageBufferTransferFunctionKey,
-                          kCVImageBufferTransferFunction_ITU_R_709_2, kCVAttachmentMode_ShouldPropagate);
+                          srgb_transfer ? kCVImageBufferTransferFunction_sRGB : kCVImageBufferTransferFunction_ITU_R_709_2,
+                          kCVAttachmentMode_ShouldPropagate);
     CVBufferSetAttachment(pb, kCVImageBufferYCbCrMatrixKey, kCVImageBufferYCbCrMatrix_ITU_R_709_2, kCVAttachmentMode_ShouldPropagate);
 }
 
@@ -502,28 +519,41 @@ BLOODSHOT_EXPORT uint64_t bloodshot_av_write_frame(uint64_t handle, const uint8_
             } else if (s->straight_alpha) {
                 static_assert(__BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__, "BGRA alpha byte assumes little-endian");
                 const uint8_t *lut = bs_av_straight_lut();
-                const uint32_t w = s->width;
-                for (uint32_t y = 0; y < s->height; y++) {
-                    const uint8_t *in = bgra + (size_t)y * (size_t)row_bytes;
-                    uint8_t *out = dst + (size_t)y * dst_bpr;
-                    uint32_t a_and = ~0u, a_or = 0u;
-                    for (uint32_t x = 0; x < w; x++) {
-                        uint32_t px; memcpy(&px, in + (size_t)x * 4u, sizeof(px));
-                        a_and &= px; a_or |= px;
-                    }
-                    if ((a_and & 0xFF000000u) == 0xFF000000u) {
-                        memcpy(out, in, (size_t)row_bytes);
-                    } else if ((a_or & 0xFF000000u) == 0u) {
-                        memset(out, 0, (size_t)row_bytes);
-                    } else {
-                        for (uint32_t x = 0; x < w; x++, in += 4, out += 4) {
-                            const uint8_t *row = lut + in[3] * 256;
-                            out[0] = row[in[0]];
-                            out[1] = row[in[1]];
-                            out[2] = row[in[2]];
-                            out[3] = in[3];
+                const uint32_t w = s->width, h = s->height;
+                const size_t rb = (size_t)row_bytes;
+                void (^convert_rows)(uint32_t, uint32_t) = ^(uint32_t y0, uint32_t y1) {
+                    for (uint32_t y = y0; y < y1; y++) {
+                        const uint8_t *in = bgra + (size_t)y * rb;
+                        uint8_t *out = dst + (size_t)y * dst_bpr;
+                        uint32_t a_and = ~0u, a_or = 0u;
+                        for (uint32_t x = 0; x < w; x++) {
+                            uint32_t px; memcpy(&px, in + (size_t)x * 4u, sizeof(px));
+                            a_and &= px; a_or |= px;
+                        }
+                        if ((a_and & 0xFF000000u) == 0xFF000000u) {
+                            memcpy(out, in, rb);
+                        } else if ((a_or & 0xFF000000u) == 0u) {
+                            memset(out, 0, rb);
+                        } else {
+                            for (uint32_t x = 0; x < w; x++, in += 4, out += 4) {
+                                const uint8_t *row = lut + in[3] * 256;
+                                out[0] = row[in[0]];
+                                out[1] = row[in[1]];
+                                out[2] = row[in[2]];
+                                out[3] = in[3];
+                            }
                         }
                     }
+                };
+                const uint32_t strip = 64u;
+                const size_t strips = ((size_t)h + strip - 1u) / strip;
+                if (strips > 1u && (uint64_t)w * (uint64_t)h >= 262144u) {
+                    dispatch_apply(strips, DISPATCH_APPLY_AUTO, ^(size_t st) {
+                        const uint32_t y0 = (uint32_t)(st * strip);
+                        convert_rows(y0, y0 + strip < h ? y0 + strip : h);
+                    });
+                } else {
+                    convert_rows(0u, h);
                 }
             } else if (dst_bpr == (size_t)row_bytes) {
                 memcpy(dst, bgra, (size_t)need);
@@ -537,7 +567,7 @@ BLOODSHOT_EXPORT uint64_t bloodshot_av_write_frame(uint64_t handle, const uint8_
                 NSString *msg = [NSString stringWithFormat:@"CVPixelBufferUnlockBaseAddress failed (CVReturn=%d)", (int)ucvr];
                 bs_av_set_error(msg.UTF8String);
             } else if (valid) {
-                bs_av_attach_bt709(pb);
+                bs_av_attach_bt709(pb, s->srgb_transfer);
                 ok = bs_av_append_frame(s, pb, pts, @"AVAssetWriter appendPixelBuffer failed");
             }
         }

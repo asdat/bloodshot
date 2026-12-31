@@ -13,7 +13,7 @@ float hemispherical_R(float eta) {
     return max(0.f,log((10893.f*eta-1438.2f)/(-774.4f*eta*eta+10212.f*eta+1.f)));
 }
 float3 coat_path(float4 coat,float mu) {
-    if (all(coat.xyz==1)) return 1;
+    if (!has_coat_tint || all(coat.xyz==1)) return 1;
     return pow(coat.xyz,.5f/refracted_cosine(mu,coat.w));
 }
 // Eq. 135 for diffuse return, Eq. 138 for smooth specular return. Blend
@@ -23,7 +23,7 @@ float3 coat_delta(float4 coat,float mu,float3 albedo,float3 fraction) {
     float kr=1-(1-hemispherical_R(eta))/sq(eta);
     float ks=dielectric_boundary(mu,1/eta).reflectance;
     float3 k=mix(float3(kr),float3(ks),fraction);
-    return (1-k)/max(float3(1e-6f),1-k*albedo*coat.xyz*coat.xyz);
+    return (1-k)/max(float3(1e-6f),1-k*albedo*coat.xyz);
 }
 // |(a + b exp(i 2β)) / (1 + ab exp(i 2β))|² for real s/p
 // interface amplitudes. Evaluate complex numerator and denominator

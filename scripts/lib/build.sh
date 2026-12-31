@@ -72,11 +72,14 @@ inputs_changed() {
   [[ -n "$hit" ]]
 }
 
-bloodshot_inputs=("$ROOT/workspace.blood" "$ROOT/src" "$ROOT/pkg")
+bloodshot_inputs=(
+  "$ROOT/workspace.blood" "$ROOT/src" "$ROOT/pkg"
+  "$ROOT/scripts/lib/env.sh" "$ROOT/scripts/lib/build.sh" "$ROOT/scripts/lib/wgpu.sh"
+)
 # Films under src/examples/ never import sibling films, and standalone tools in
 # src/cli/ never import src/examples/, so editing a film only invalidates its
-# own binary while engine, pkg/, and workspace.blood edits still invalidate all
-# targets (golden keeps watching all of bloodshot_inputs).
+# own binary while engine, pkg/, workspace.blood, and build-wrapper edits still
+# invalidate all targets once (golden keeps watching all of bloodshot_inputs).
 example_inputs() {
   if [[ -n "${EXAMPLE_DIR:-}" ]]; then
     EXAMPLE_INPUTS=(--prune "$ROOT/src/examples" "${bloodshot_inputs[@]}" "$EXAMPLE_DIR")
@@ -94,6 +97,10 @@ is_exec_file() {
   [[ -f "$1" && -x "$1" ]]
 }
 
+is_blood_binary() {
+  is_exec_file "$1" && bs_cpu_matches "$1"
+}
+
 reject_dir_bin() {
   local bin="$1"
   if [[ -d "$bin" ]]; then
@@ -105,7 +112,7 @@ reject_dir_bin() {
 needs_rebuild() {
   local bin="$1"
   shift
-  ! is_exec_file "$bin" || inputs_changed "$bin" "${bloodshot_inputs[@]}" "$@"
+  ! is_blood_binary "$bin" || inputs_changed "$bin" "${bloodshot_inputs[@]}" "$@"
 }
 
 # A successful compile may still have read an earlier edit. Keep the last
@@ -119,7 +126,7 @@ publish_build() {
   fi
   reject_dir_bin "$bin" || return 1
   mkdir -p "${bin%/*}"
-  mv -f "$built" "$bin"
+  bs_publish_binary "$built" "$bin"
 }
 
 # Keep ordinary builds and proofs behind the same lock and publication
@@ -200,12 +207,14 @@ win_delayload_env() {
   fi
 }
 compile_example() (
+  if [[ "$cmd" != frames ]]; then require_pkg; fi
   cd "$ROOT"
   lock_compiler
   example_inputs
   reject_dir_bin "$EXAMPLE_BIN" || return 1
   # A concurrent cold invocation may have published this binary while we waited.
-  if [[ "${1:-}" == cache ]] && is_exec_file "$EXAMPLE_BIN" && ! inputs_changed "$EXAMPLE_BIN" "${EXAMPLE_INPUTS[@]}"; then return 0; fi
+  if [[ "${1:-}" == cache ]] && is_blood_binary "$EXAMPLE_BIN" && ! inputs_changed "$EXAMPLE_BIN" "${EXAMPLE_INPUTS[@]}"; then return 0; fi
+  if [[ "$cmd" != frames ]]; then require_linux_ui_headers || return 1; fi
   # Blood 0.0.23+ `build` syncs authored edits without rewriting sources and keeps
   # incremental build/object caches warm (`--frozen` skips writing receipts and misses
   # every cache; a preceding `load .` uses a separate store).
@@ -219,6 +228,11 @@ compile_example() (
   # clang and lld-link append .exe on Windows whatever -o says.
   built="$stage/$EXAMPLE_NAME"
   [[ -f "$built" ]] || built="$stage/$EXAMPLE_NAME$BIN_SUFFIX"
+  if [[ "$cmd" != frames ]]; then
+    rebuild_target="$EXAMPLE_NAME"
+    [[ "${EXAMPLE_FILE:-}" == "$ROOT/src/cli/"* ]] && rebuild_target="${EXAMPLE_FILE#"$ROOT"/}"
+    reject_linux_ui_stub_bin "$built" "$EXAMPLE_NAME" "./scripts/bloodshot build $rebuild_target" || return 1
+  fi
   publish_build "$built" "$EXAMPLE_BIN" "$stage/started" "${EXAMPLE_INPUTS[@]}"
   # Only the lock winner reports a build, and only after atomic publication.
   if [[ "$cmd" == warmup ]]; then echo built >&3; fi
@@ -226,12 +240,13 @@ compile_example() (
 
 build_if_needed() {
   resolve_example "$1"
+  require_pkg
   if [[ -n "${2:-}" ]]; then
     EXAMPLE_BIN="$2/${EXAMPLE_NAME}${BIN_SUFFIX}"
   fi
   reject_dir_bin "$EXAMPLE_BIN" || return 1
   example_inputs
-  if ! is_exec_file "$EXAMPLE_BIN" || inputs_changed "$EXAMPLE_BIN" "${EXAMPLE_INPUTS[@]}"; then
+  if ! is_blood_binary "$EXAMPLE_BIN" || inputs_changed "$EXAMPLE_BIN" "${EXAMPLE_INPUTS[@]}"; then
     if [[ "${BLOODSHOT_PREBUILT_ONLY:-}" == 1 && ( "$cmd" == _project-render || "$cmd" == track ) ]]; then
       echo "bloodshot: $EXAMPLE_NAME is missing or stale; run ./scripts/bloodshot warmup" >&2
       return 1
@@ -251,14 +266,15 @@ build_tool() {
   done
   TOOL_BIN="$bin"
   reject_dir_bin "$bin" || return 1
-  if is_exec_file "$bin" && [[ ! "$ROOT/tools" -nt "$bin" ]] && ! inputs_changed "$bin" "${inputs[@]}"; then
+  if is_blood_binary "$bin" && [[ ! "$ROOT/tools" -nt "$bin" ]] && ! inputs_changed "$bin" "${inputs[@]}"; then
     return 0
   fi
+  require_pkg
   (
     cd "$ROOT"
     lock_compiler
     reject_dir_bin "$bin" || exit 1
-    if is_exec_file "$bin" && [[ ! "$ROOT/tools" -nt "$bin" ]] && ! inputs_changed "$bin" "${inputs[@]}"; then
+    if is_blood_binary "$bin" && [[ ! "$ROOT/tools" -nt "$bin" ]] && ! inputs_changed "$bin" "${inputs[@]}"; then
       exit 0
     fi
     stage="$(mktemp -d "$ROOT/target/.compile.XXXXXX")"

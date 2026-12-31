@@ -13,7 +13,7 @@ fn probeWeight(p:vec3f,normal0:vec3f)->f32 {
 fn diffuseAlbedo(l:Closure)->vec3f {
     var kd=l.kd*l.remaining;
     if(hasCoat && l.coat>0.) {kd*=mix(vec3f(1),l.coatReturn*coatPath(l.id,2./3.),l.coat);}
-    if(hasFuzz && l.fuzzWeight>0.) {kd*=1.-l.fuzzWeight*l.fuzzLtc.z;}
+    if(hasFuzz && l.fuzzWeight>0.) {let fr=l.fuzzWeight*l.fuzzLtc.z;kd*=1.-fr;if(hasMatExt) {kd+=l.fuzzColor*fr;}}
     return kd;
 }
 fn gather(p:vec3f,normal0:vec3f,iteration:u32)->vec3f {
@@ -60,10 +60,15 @@ fn receive(r:Ray,hit:Hit,time:f32,key:u32)->vec3f {
     if(hit.id==none) {
         var sky=cam.sky.xyz+cam.dome.xyz*pow(saturate(r.d.y),cam.dome.w);
         if(cam.envP>0.) {
-            let u=fract(.5+(cam.env.z-atan2(r.d.x,r.d.z))/tau);
+            var u=fract(.5+(cam.env.z-atan2(r.d.x,r.d.z))/tau);
             let v=acos(clamp(r.d.y,-1.,1.))/pi;
-            let q=min(cam.skySize-1u,vec2u(vec2f(u,v)*vec2f(cam.skySize)));
-            sky+=cell(q.y*cam.skySize.x+q.x).xyz*cam.env.y;
+            if(domeLinear()) {
+                if(u>=1.) {u=0.;}
+                sky+=domeBilinear(u,v)*cam.env.y;
+            } else {
+                let q=min(cam.skySize-1u,vec2u(vec2f(u,v)*vec2f(cam.skySize)));
+                sky+=cell(q.y*cam.skySize.x+q.x).xyz*cam.env.y;
+            }
         }
         return sky;
     }

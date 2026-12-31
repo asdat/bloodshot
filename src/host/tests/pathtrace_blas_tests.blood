@@ -187,6 +187,31 @@ test "bloodshot.gpu: static BLAS compaction shrinks large static meshes and repl
     }
 }
 
+test "bloodshot.gpu: Metal builds only drawn meshes and remaps slots on a backward seek" {
+    if std.os.target_os() != 1u8 { return }
+    provide { Host, BlasCompactStatsHost, std.sys.Host } {
+        let g = Geometry3D {}
+        let open = bc_wavy_grid(102, 97, 1.1, 1.2, 0.12)
+        let close: Vec<V3> = []
+        for p in open.positions.view_of() { close.push(v3(p.x + 0.1, p.y, p.z)) }
+        let fixed: [V3; 0] = []
+        let water = g.shutter_mesh(move open, close.view_of(), fixed)?
+        let dense = g.add(bc_wavy_grid(245, 213, 1.7, 1.1, 0.17))
+        let panel = g.add(Mesh3D.panel())
+        let before = bc_read_stats()
+        let first = bc_trace_mesh(g, water, panel, 31, 32, 32)?
+        let after_water = bc_read_stats()
+        // The unused static grid must not have been built and compacted.
+        assert after_water[17] == before[17]
+        let other = bc_trace_mesh(g, dense, panel, 31, 32, 32)?
+        let after_dense = bc_read_stats()
+        if !bc_cache_disabled() { assert after_dense[17] == before[17] + 1 }
+        assert bc_hash_f32(first.view_of()) != bc_hash_f32(other.view_of())
+        let replay = bc_trace_mesh(g, water, panel, 31, 32, 32)?
+        assert_pixels_identical(first.view_of(), replay.view_of())
+    }
+}
+
 priv fn bc_groom_fixture(mut bank: Geometry3D, guides: u64, per_guide: u32, knots: u64, shift_x: f32) -> MeshId fails { Error } {
     let gr = Groom3D {}
     let sn = v3(0.08, 0.0, 0.0)
@@ -292,11 +317,19 @@ test "bloodshot.gpu: static Groom3D BLAS compaction shrinks dense static grooms 
 priv extern service LinuxBvhStatsHost {
     @target(os: "linux")
     fn stats(mut out: [u64]) -> u64 = "bloodshot_trace_bvh_stats"
+    @target(os: "linux")
+    fn pack_stats(mut out: [u64]) -> u64 = "bloodshot_trace_pack_stats"
 }
 
 priv fn read_linux_bvh_stats() -> (u64, u64) needs { LinuxBvhStatsHost } {
     let out: [u64; 2] = [0u64; 2]
     assert LinuxBvhStatsHost.stats(mut out) == 1u64
+    (out[0], out[1])
+}
+
+priv fn read_linux_pack_stats() -> (u64, u64) needs { LinuxBvhStatsHost } {
+    let out: [u64; 2] = [0u64; 2]
+    assert LinuxBvhStatsHost.pack_stats(mut out) == 1u64
     (out[0], out[1])
 }
 
@@ -485,5 +518,70 @@ test "bloodshot.gpu: linux per-mesh BVH reuse survives topology changes and reor
         evict_linux_bvh_bank()?
         let dup_fresh = trace_sphere_cylinder(dg1, ds1, ds2, dp1, 71u64)?
         assert_pixels_identical(dup_warm.view_of(), dup_fresh.view_of())
+    }
+}
+
+priv fn trace_alpha_pack_frame(
+    g: Geometry3D, alpha_mesh: MeshId, opaque_mesh: MeshId, panel: MeshId,
+    mask: Map3D, mode: u32, key: u64,
+) -> Vec<f32> needs { Host } fails { Error } {
+    let s = Scene3D {}
+    s.begin(bc_cam(), Trace3D {
+        sample_key: .Some(key), spp: 2u32, bounces: 2u32, denoise_passes: 0u32
+        environment: v3(0.04, 0.05, 0.07), firefly_limit: 0.0
+    })
+    s.directional(panel, v3(-0.35, -0.45, -0.82), 0.5, v3(3.0, 2.8, 2.5))
+    let alpha_mat = Material3D { albedo: v3(0.8, 0.2, 0.2), roughness: 0.5, alpha_map: mask, alpha_cutoff: 0.5 }
+    let opaque_mat = Material3D { albedo: v3(0.3, 0.6, 0.8), roughness: 0.3 }
+    s.instance(alpha_mesh, Transform3D.at(v3(-0.6, 0.0, 0.0)), alpha_mat)
+    if mode >= 1u32 {
+        s.instance(alpha_mesh, Transform3D.at(v3(-0.6, 0.7, -0.5)), Material3D { holdout: true, ..alpha_mat })
+        s.instance(opaque_mesh, Transform3D.at(v3(0.55, 0.0, 0.0)), opaque_mat)
+    }
+    if mode >= 2u32 {
+        s.instance(alpha_mesh, Transform3D.at(v3(0.0, -0.4, 0.2)), opaque_mat)
+    }
+    trace_size(g, s, 24u32, 24u32)?
+}
+
+test "bloodshot.gpu: linux CPU packed BLAS skips alpha-only meshes and packs lazily when opaque" {
+    if std.os.target_os() != 0u8 { return }
+    provide { std.sys.SystemEnv, std.sys.SystemProcess } {
+        if ensure_cpu_trace_child("linux packed BLAS alpha")? { return }
+    }
+    provide { Host, LinuxBvhStatsHost } {
+        evict_linux_bvh_bank()?
+        let g = Geometry3D {}
+        let panel = g.add(Mesh3D.panel())
+        let alpha_mesh = g.add(Mesh3D.sphere(0.5, 2u64))
+        let opaque_mesh = g.add(Mesh3D.cylinder(0.35, 1.0, 12u64, true))
+        let mask = g.image(2u32, 1u32, [0u8, 0u8, 0u8, 255u8, 255u8, 0u8, 0u8, 255u8])?
+
+        // Frame 0: alpha-only mesh (plus mask==0 directional light) packs nothing.
+        let (c0, b0) = read_linux_pack_stats()
+        let _ = trace_alpha_pack_frame(g, alpha_mesh, opaque_mesh, panel, mask, 0u32, 80u64)?
+        let (c1, b1) = read_linux_pack_stats()
+        assert c1 == c0 && b1 == b0
+
+        // Frame 1: alpha-only (incl. holdout+alpha) stays unpacked; unrelated opaque mesh packs.
+        let _ = trace_alpha_pack_frame(g, alpha_mesh, opaque_mesh, panel, mask, 1u32, 81u64)?
+        let (c2, b2) = read_linux_pack_stats()
+        assert c2 - c1 == 1u64 && b2 > b1
+
+        // Frame 2: adding an opaque instance of the previously alpha-only mesh packs it lazily.
+        let mixed_warm = trace_alpha_pack_frame(g, alpha_mesh, opaque_mesh, panel, mask, 2u32, 82u64)?
+        let (c3, b3) = read_linux_pack_stats()
+        assert c3 - c2 == 1u64 && b3 > b2
+
+        // Frame 3: replay reuses both packed BLASes with bit-identical pixels.
+        let mixed_replay = trace_alpha_pack_frame(g, alpha_mesh, opaque_mesh, panel, mask, 2u32, 82u64)?
+        let (c4, b4) = read_linux_pack_stats()
+        assert c4 == c3 && b4 == b3
+        assert_pixels_identical(mixed_warm.view_of(), mixed_replay.view_of())
+
+        // Fresh bank render matches the lazily packed multi-frame render bit-for-bit.
+        evict_linux_bvh_bank()?
+        let mixed_fresh = trace_alpha_pack_frame(g, alpha_mesh, opaque_mesh, panel, mask, 2u32, 82u64)?
+        assert_pixels_identical(mixed_warm.view_of(), mixed_fresh.view_of())
     }
 }

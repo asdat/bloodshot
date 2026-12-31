@@ -33,7 +33,7 @@ float3 stellar_flux(device const Object &lamp, float3 normal, float3 dir) {
 }
 // The cosine window on a silk falls to zero at both edges. A separable
 // tent has an analytic inverse and retains support over the entire panel.
-bool soft_panel(device const Object &o) { return o.finish.w==3 || o.finish.w==7; }
+bool soft_panel(device const Object &o) { return has_soft_panels && (o.finish.w==3 || o.finish.w==7); }
 float2 sample_panel(device const Object &o, float2 u) {
     if (!soft_panel(o)) return u-.5f;
     float2 v = u*2-1;
@@ -47,20 +47,22 @@ float panel_density(device const Object &o, float2 uv) {
 // One-sided studio_light (finish.w == 2) or scrim (finish.w == -3) with cone.x > 0 emits
 // only into its +z (+u x v) hemisphere. `outgoing` points from the lamp toward the receiver.
 bool studio_backface(device const Object &lamp, float3 outgoing) {
-    return (lamp.finish.w == 2 || lamp.finish.w == -3) && lamp.cone.x > 0 && dot(lamp.z.xyz, outgoing) <= 0;
+    return has_one_sided_lights && (lamp.finish.w == 2 || lamp.finish.w == -3) && lamp.cone.x > 0 && dot(lamp.z.xyz, outgoing) <= 0;
 }
 float lamp_specular_scale(device const Object &lamp) {
+    if (!has_light_scale) return 1.f;
     float k = lamp.finish.w;
     return (k == 1 || k == 2 || k == 3 || k == 7 || k == 8 || k == -3) ? lamp.lamp.w : 1.f;
 }
 // ScrimOptions.glossy_only (cone.y > 0 on finish.w == -3) suppresses diffuse emission.
 float lamp_diffuse_scale(device const Object &lamp) {
-    return (lamp.finish.w == -3 && lamp.cone.y > 0) ? 0.f : 1.f;
+    return (has_light_scale && lamp.finish.w == -3 && lamp.cone.y > 0) ? 0.f : 1.f;
 }
 // Emitters omitted from the TLAS (mask 0) have no competing BSDF hit in MIS.
 bool lamp_is_hidden_field(device const Object &lamp) {
     float k = lamp.finish.w;
-    return (k == 5 && lamp.lamp.w == 2) || ((k == 2 || k == 7) && lamp.lamp.w == 0);
+    return (has_spot_lights && k == 5 && lamp.lamp.w == 2) ||
+           (has_light_scale && (k == 2 || k == 7) && lamp.lamp.w == 0);
 }
 float light_pdf(device const Object &lamp, float3 point, float3 dir, float dist2) {
     if (studio_backface(lamp, -dir)) return 0.f;
@@ -82,7 +84,7 @@ bool occluded(World scene, float3 origin, float3 d, float distance, float time, 
         if (null_medium_occluded(scene,shadow,2u,time)) return true;
     } else
 #endif
-    if (visible_hit(test,shadow,scene,2u,time,true).type != intersection_type::none) return true;
+    if (confirm_any_hit(test,shadow,scene,2u,time,visible_hit(test,shadow,scene,2u,time,true))) return true;
 #if SPECIALIZE
     if (has_spheres && sphere_occluded(scene.spheres,shadow,2u,time)) return true;
 #endif
@@ -178,12 +180,12 @@ float3 visibility_skipped(World scene,device const Object *objects,device const 
                           float time,float start,uint ignore,bool clear_shadow,int star,
                           thread bool &skipped,thread float &hitDist) {
     const bool toStar=has_stars && star>=0;
-    if (!has_panes && !has_null_medium_tlas && !ignore && !clear_shadow &&
+    if (!has_panes && !has_null_medium_tlas && (!has_shadow_groups || !ignore) && !clear_shadow &&
         (!has_hetero_medium || scene.coverage.within==0u)) {
         if (toStar) {
             Query test;
             test.assume_geometry_type(geometry_type::triangle);
-            auto hit=visible_hit(test,ray(p,d,start,INFINITY),scene,2u,time);
+            auto hit=forward_visible_hit(test,ray(p,d,start,INFINITY),scene,2u,time);
             if (hit.type==intersection_type::none || hit.instance_id!=uint(star)) return float3(0);
 #if SPECIALIZE
             if (has_spheres && sphere_occluded(scene.spheres,ray(p,d,start,hit.distance),2u,time)) return float3(0);
@@ -214,7 +216,7 @@ float3 visibility_skipped(World scene,device const Object *objects,device const 
     float segStart=start;
     uint transHits=0u;
     [[unroll(1)]] for (uint i=0;i<32;++i) {
-        auto h=visible_hit(test,ray(p,d,start,end),scene,2u,time);
+        auto h=forward_visible_hit(test,ray(p,d,start,end),scene,2u,time);
         uint inst=h.type==intersection_type::none ? ~0u : h.instance_id;
         float hdist=h.type==intersection_type::none ? end : h.distance;
         bool front=h.type==intersection_type::none ? true : h.triangle_front_facing;
@@ -279,8 +281,8 @@ float3 visibility_skipped(World scene,device const Object *objects,device const 
             int cur=medium_top(media);
             if (cur>=0) tau*=shadow_segment_tau(objects[cur],bank,scene,p,d,segStart,hdist,time,i);
             else if (!front) tau*=shadow_segment_tau(o,bank,scene,p,d,segStart,hdist,time,i);
-            if (front) medium_push(media,int(inst),hitPrio);
-            else medium_remove(media,int(inst));
+            float eps=max(0x1p-19f,hdist*0x1p-18f);
+            cross_null_medium_shadow(objects,bank,inst,front,hitPrio,p,d,max(start,hdist-eps),min(end,past_pane(hdist)),time,ignore,media);
             segStart=hdist;
 #endif
         } else if (has_transparent_shadows(o) && obj_is_dielectric(o,hitPrio) && o.lamp.w>0.f) {

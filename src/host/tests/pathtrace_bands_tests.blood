@@ -10,6 +10,10 @@ priv fn pb_scene(spp: u32, passes: u32, cov: f32) -> (Geometry3D, Scene3D) {
 }
 
 priv fn pb_scene_cfg(spp: u32, bounces: u32, passes: u32, cov: f32, adaptive_error: f32) -> (Geometry3D, Scene3D) {
+    pb_scene_min(spp, 8u32, bounces, passes, cov, adaptive_error)
+}
+
+priv fn pb_scene_min(spp: u32, min_spp: u32, bounces: u32, passes: u32, cov: f32, adaptive_error: f32) -> (Geometry3D, Scene3D) {
     let g = Geometry3D {}
     let sphere = g.add(Mesh3D.sphere(0.55, 3))
     let panel = g.add(Mesh3D.panel())
@@ -17,7 +21,7 @@ priv fn pb_scene_cfg(spp: u32, bounces: u32, passes: u32, cov: f32, adaptive_err
     s.begin(
         Camera3D { eye: v3(0.0, 0.8, 3.8), target: v3(0.0, 0.0, 0.0), focus_distance: 3.9, fov_y_deg: 45.0 },
         Trace3D {
-            sample_key: .Some(37u64), spp, min_spp: 8u32, bounces, denoise_passes: passes
+            sample_key: .Some(37u64), spp, min_spp, bounces, denoise_passes: passes
             coverage_filter: cov, firefly_limit: 0.0, adaptive_error, environment: v3(0.08, 0.09, 0.12)
         },
     )
@@ -126,10 +130,10 @@ priv fn pb_run_role(role: str, dir: str) needs { Host, std.sys.Fs } fails { Erro
         return
     }
     if role == "ad_hi_ref" || role == "ad_hi_crop" || role == "ad_hi_band" {
-        // 1024 spp * 16 bounces = 16,384 rays/px -> 8,192 px/strip on Apple9+ (128M budget):
+        // Wave 0 = 512 spp * 32 bounces = 16,384 rays/px -> 8,192 px/strip on Apple9+ (128M budget):
         // full 192w picks 40-row strips ([0,40), [40,80), [80,108)), while the cropped width
         // previously picked taller strips and started at unaligned roi.y.
-        let (gh, sh) = pb_scene_cfg(1024u32, 16u32, 2u32, 0.0, 0.04)
+        let (gh, sh) = pb_scene_min(528u32, 512u32, 32u32, 2u32, 0.0, 0.04)
         if role != "ad_hi_ref" { Host.pathtrace_region(48u32, 28u32, 80u32, 60u32) }
         let ph = trace_size(gh, sh, 192u32, 108u32)?
         pb_write_f32s("$dir/${role}.bin", ph.view_of())?
@@ -138,17 +142,19 @@ priv fn pb_run_role(role: str, dir: str) needs { Host, std.sys.Fs } fails { Erro
     if role == "ad_hr_ref" || role == "ad_hr_crop" {
         // Raw (passes=0) short crop whose expanded height (32) is smaller than the 40-row
         // strip height yet straddles y=40, so grid-aligned tiling must still split it.
-        let (gr, sr) = pb_scene_cfg(1024u32, 16u32, 0u32, 0.0, 0.04)
+        let (gr, sr) = pb_scene_min(528u32, 512u32, 32u32, 0u32, 0.0, 0.04)
         if role == "ad_hr_crop" { Host.pathtrace_region(48u32, 34u32, 80u32, 12u32) }
         let pr = trace_size(gr, sr, 192u32, 108u32)?
         pb_write_f32s("$dir/${role}.bin", pr.view_of())?
         return
     }
-    if role == "ad_col_ref" || role == "ad_col_crop" {
-        // 1024 spp * 32 bounces = 32,768 rays/px -> 4,096 px/strip on Apple9+, so 4200w
-        // splits horizontally at x=4096 (rows=1); crop straddles x=4096 with rw < cols.
-        let (gw, sw) = pb_scene_cfg(1024u32, 32u32, 0u32, 0.0, 0.04)
-        if role == "ad_col_crop" { Host.pathtrace_region(4060u32, 0u32, 72u32, 2u32) }
+    if role == "ad_col_ref" || role == "ad_col_crop" || role == "ad_col_seam" {
+        // Wave 0 = 1008 spp * 32 bounces = 32,256 rays/px -> 4,161 px/strip on Apple9+, so 4200w
+        // splits horizontally at x=4160 (rows=1); crop straddles x=4160 with rw < cols.
+        // Inside the 4160x1 tile, wave 0 also slices columns every 384 px (<= 12M rays/CB).
+        let (gw, sw) = pb_scene_min(1024u32, 1008u32, 32u32, 0u32, 0.0, 0.04)
+        if role == "ad_col_crop" { Host.pathtrace_region(4124u32, 0u32, 72u32, 2u32) }
+        if role == "ad_col_seam" { Host.pathtrace_region(360u32, 0u32, 48u32, 2u32) }
         let pw = trace_size(gw, sw, 4200u32, 2u32)?
         pb_write_f32s("$dir/${role}.bin", pw.view_of())?
         return
@@ -282,9 +288,14 @@ test "bloodshot.gpu: banded fixed-sample MetalRT scratch is bit-identical across
 
         let _ = pb_spawn(exe, dir, "ad_col_ref", "", "")?
         let _ = pb_spawn(exe, dir, "ad_col_crop", "", "")?
-        pb_assert_roi_eq(std.sys.Fs.read("$dir/ad_col_ref.bin")?.view_of(),
+        let _ = pb_spawn(exe, dir, "ad_col_seam", "", "")?
+        let ref_ad_col = std.sys.Fs.read("$dir/ad_col_ref.bin")?
+        pb_assert_roi_eq(ref_ad_col.view_of(),
                          std.sys.Fs.read("$dir/ad_col_crop.bin")?.view_of(),
-                         4200u32, CpRoi { x: 4060, y: 0, w: 72, h: 2 }, "ad_col_crop")?
+                         4200u32, CpRoi { x: 4124, y: 0, w: 72, h: 2 }, "ad_col_crop")?
+        pb_assert_roi_eq(ref_ad_col.view_of(),
+                         std.sys.Fs.read("$dir/ad_col_seam.bin")?.view_of(),
+                         4200u32, CpRoi { x: 360, y: 0, w: 48, h: 2 }, "ad_col_seam")?
 
         let _ = pb_spawn(exe, dir, "ad_s_ref", "", "")?
         let log_ad_s = pb_spawn(exe, dir, "ad_s_b16", "16", "")?
@@ -307,6 +318,7 @@ priv const METAL_PACE_OBJC_HARNESS: str = """
 
 int main(void) {
     @autoreleasepool {
+        if ([MTLCreateSystemDefaultDevice() supportsFamily:MTLGPUFamilyApple9]) puts("hardware RT");
         // Normal scenes and light Apple9+ alpha scenes keep full #813 budgets.
         assert(bs_strip_alpha_budget(512u << 20, true, 0u) == (512u << 20));
         assert(bs_strip_alpha_budget(512u << 20, true, 63u) == (512u << 20));
@@ -332,6 +344,27 @@ int main(void) {
         assert(c == 16u && r == 16u);
         bs_strip_shape_2d(256ull, 1280u, 8u, &c, &r);
         assert(c == 32u && r == 8u);
+
+        // Wave-0 adaptive slicing bounds each CB by cbCap, splitting columns on 1-row overflow.
+        const uint64_t cap = 12u << 20;
+        bs_adapt_w0_slice(3840u, 1u, 512ull * 32ull, cap, true, &c, &r);
+        assert(c == 768u && r == 1u && (uint64_t)c * r * 512ull * 32ull <= cap);
+        bs_adapt_w0_slice(4160u, 1u, 1008ull * 32ull, cap, true, &c, &r);
+        assert(c == 384u && r == 1u && (uint64_t)c * r * 1008ull * 32ull <= cap);
+        bs_adapt_w0_slice(3840u, 2u, 512ull * 32ull, cap, true, &c, &r);
+        assert(c == 768u && r == 1u);
+        bs_adapt_w0_slice(1000u, 4u, 8000ull, cap, true, &c, &r);
+        assert(c == 1000u && r == 1u);
+        bs_adapt_w0_slice(1000u, 10u, 4000ull, cap, true, &c, &r);
+        assert(c == 1000u && r == 2u);
+        bs_adapt_w0_slice(100u, 1u, 2ull << 20, cap, true, &c, &r);
+        assert(c == 6u && r == 1u);
+        bs_adapt_w0_slice(100u, 1u, 20ull << 20, cap, true, &c, &r);
+        assert(c == 1u && r == 1u);
+        bs_adapt_w0_slice(3840u, 1u, 512ull * 32ull, cap, false, &c, &r);
+        assert(c == 3840u && r == 1u);
+        bs_adapt_w0_slice(64u, 16u, 100ull, cap, true, &c, &r);
+        assert(c == 64u && r == 16u);
 
         // Splitting preserves 16-px alignment on interior horizontal seams.
         BsStripRect a, b;
@@ -516,6 +549,21 @@ test "bloodshot.gpu: MetalRT 2D strip pacing and preemption retry are bit-identi
                 pb_write_f32s("$dir/${role}.bin", px.view_of())?
                 return
             }
+            if role == "passes" || role == "passes_retry" || role == "single_crop" {
+                let (g, s) = pb_scene_cfg(33u32, 16u32, 0u32, 0.0, 0.0)
+                let groom = Groom3D {}
+                let zero = v3(0.0, 0.0, 0.0)
+                let a = HairKnot3D { center: v3(-0.1, 0.8, 0.8), side_n: zero, side_b: zero, v: 0.0 }
+                let b = HairKnot3D { center: v3(0.1, -0.8, 0.8), v: 1.6, ..a }
+                let c = HairKnot3D { center: v3(0.4, -0.8, 0.8), ..b }
+                groom.guide(HairGuide3D { seed: 11u32, count: 1u32, radius: 0.04 }, [a, b], [a, c])?
+                s.instance(g.groom(move groom)?, Transform3D {}, Material3D { fiber: true })
+                defer Host.pathtrace_region(0u32, 0u32, 0u32, 0u32)
+                if role == "single_crop" { Host.pathtrace_region(13u32, 17u32, 69u32, 61u32) }
+                let px = trace_size(g, s, 96u32, 96u32)?
+                pb_write_f32s("$dir/${role}.bin", px.view_of())?
+                return
+            }
             if role == "q_ref" || role == "q_2d" {
                 let (g, s) = pb_alpha_stack(16u64, 16u32, 1u32)?
                 let px = trace_size(g, s, 84u32, 36u32)?
@@ -566,6 +614,21 @@ test "bloodshot.gpu: MetalRT 2D strip pacing and preemption retry are bit-identi
         pb_assert_eq(ref_bin.view_of(), std.sys.Fs.read("$dir/2d.bin")?.view_of(), "pace_2d")?
         pb_assert_eq(ref_bin.view_of(), std.sys.Fs.read("$dir/b8.bin")?.view_of(), "pace_b8")?
         pb_assert_eq(ref_bin.view_of(), std.sys.Fs.read("$dir/retry.bin")?.view_of(), "pace_retry")?
+
+        // On hardware RT the full shot crosses the sample-pass budget, the
+        // crop fits one pass, and the last pass has a single Sobol sample.
+        if run_out.stdout.contains("hardware RT") {
+            let split = pb_pace_spawn(exe, dir, "passes", "", "", "")?
+            let retry = pb_pace_spawn(exe, dir, "passes_retry", "24", "", "1")?
+            assert retry.contains("retries=1 ")
+            let single = pb_pace_spawn(exe, dir, "single_crop", "", "", "")?
+            assert split.contains("trace: sample passes=") && split.contains("min_tile=96x96")
+            assert !single.contains("trace: sample passes=")
+            let full = std.sys.Fs.read("$dir/passes.bin")?
+            pb_assert_eq(full.view_of(), std.sys.Fs.read("$dir/passes_retry.bin")?.view_of(), "pass_retry")?
+            pb_assert_roi_eq(full.view_of(), std.sys.Fs.read("$dir/single_crop.bin")?.view_of(),
+                             96u32, CpRoi { x: 13, y: 17, w: 69, h: 61 }, "pass_crop")?
+        }
 
         // Multi-lane quartet (lanes=4) across 16-px-aligned 2D tile seams on width 84.
         let log_qr = pb_pace_spawn(exe, dir, "q_ref", "", "", "")?

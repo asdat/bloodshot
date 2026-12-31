@@ -75,6 +75,7 @@ typedef struct {
     uint32_t height;
     uint32_t fps;
     bool straight_alpha;  // explicit transparent ProRes 4444 only
+    bool srgb_transfer;   // >8-bit tracks tagged IEC_sRGB to match sRGB-encoded canvas samples
     BsOutput output;      // the layout of every pixel buffer
     int64_t frame_ix;
     bool failed;
@@ -148,8 +149,9 @@ void bs_av_set_error_ns(NSString *prefix, NSError *err);
 CVPixelBufferRef bs_av_alloc_pixel_buffer(BsAvWriter *s, bool mark_failed);
 // Indexed by (alpha << 8) | channel. The same 8-bit conversion for CPU frames and Metal capture.
 const uint8_t *bs_av_straight_lut(void);
-// Tags `pb` as BT.709 so the encoder converts sRGB BGRA to YCbCr without guessing.
-void bs_av_attach_bt709(CVPixelBufferRef pb);
+// Tags `pb` with BT.709 primaries and YCbCr matrix, plus IEC sRGB (when `srgb_transfer`) or
+// BT.709 transfer matching AVVideoColorPropertiesKey so the encoder does not guess or re-curve.
+void bs_av_attach_bt709(CVPixelBufferRef pb, bool srgb_transfer);
 // Waits until the video input takes another frame, muxing audio up to it meanwhile, and yields
 // that frame's presentation time. False (the writer marked failed) if it never becomes ready or
 // the audio mux fails.
@@ -163,9 +165,9 @@ bool bs_av_append_frame(BsAvWriter *s, CVPixelBufferRef pb, CMTime pts, NSString
 // A film that asks for an audio track gets one or an error, never a silent video: each of these
 // reports its failure through `bs_av_set_error`.
 
-// Adds a 48 kHz stereo AAC input to `writer` for the file at `path`. nil if the file is missing
-// or the writer refuses the input.
-AVAssetWriterInput *bs_av_audio_add_input(AVAssetWriter *writer, NSString *path);
+// Adds a 48 kHz stereo audio input to `writer` for the file at `path`: 24-bit little-endian
+// LinearPCM when `lossless_pcm` is true (ProRes 4444), otherwise AAC. nil on missing file or refusal.
+AVAssetWriterInput *bs_av_audio_add_input(AVAssetWriter *writer, NSString *path, bool lossless_pcm);
 // Starts feeding PCM from `path` at `skip_ns` into `s->audio_input` (direct C WAV parser for
 // RIFF/WAVE, queue-deadlined AVAssetReader otherwise). False if unreadable or invalid.
 bool bs_av_audio_start(BsAvWriter *s, NSString *path, uint64_t skip_ns);

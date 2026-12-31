@@ -7,13 +7,13 @@ struct Batch {
     lattice:vec4f, probes:vec4f, history:vec4f, bank:vec4f, box:vec4f, extent:vec4f,
     size:vec2u, top:u32, lights:u32,
     origin:u32, rows:u32, first:u32, end:u32,
-    skyOffset:u32, skySize:vec2u,
+    skyOffset:u32, lightTree:u32, skySize:vec2u,
     mode:u32, envP:f32, backdrop:u32, diBase:u32,
     diOrigin:u32, diRows:u32, diFields:u32, cells:u32, iteration:u32, panes:u32,
     stellar:u32, draws:u32, orbit:u32, count:u32,
     coal:u32, clusters:u32, domain:vec4f, mapPitch:f32, pilots:u32,
     mists:u32, contactRange:f32, contactLoss:f32,
-    fogSunInscatter:f32, fogAnisotropy:f32, fogPad:f32,
+    fogSunInscatter:f32, fogAnisotropy:f32, extBase:u32,
     fog0:vec4f, fog1:vec4f,
 }
 struct Object {
@@ -56,6 +56,12 @@ fn sq(x:f32)->f32 {return x*x;}
 fn peak(x:vec3f)->f32 {return max(x.x,max(x.y,x.z));}
 fn unit(v:vec3f)->vec3f {return v*inverseSqrt(max(1.e-32,dot(v,v)));}
 fn luma(v:vec3f)->f32 {return dot(v,vec3f(.2126,.7152,.0722));}
+var<private> lgAcc:array<vec3f,8>;
+fn lightGroup(m:Object)->u32 {
+    if(!hasGroups) {return 0u;}
+    return select(0u,(u32(m.offset.w)>>10u)&7u,m.finish.w>=0. || m.finish.w==-3.);
+}
+fn lgAdd(g:u32,v:vec3f) {if(hasGroups) {lgAcc[g&7u]+=v;}}
 fn hash32(v:u32)->u32 {
     var x=(v^(v>>16u))*0x7feb352du;
     x=(x^(x>>15u))*0x846ca68bu;
@@ -101,7 +107,12 @@ fn lens(time:f32)->Lens {
     let q=cam.aim+(cam.closeAim-cam.aim)*t;
     let f=unit(q.xyz-p.xyz);
     let spin=cam.bank.y-cam.bank.x;
-    var r=right(f,cam.bank.x+t*(spin-360.*round(spin/360.)));
+    // Break exact +/-0.5-turn ties away from zero like C roundf() without the
+    // 0.49999997 + 0.5 == 1.0 float32 rounding jump at +/-179.999985 deg.
+    let a=abs(spin);
+    let n=floor(a/360.);
+    let wrap=sign(spin)*(n+step(180.,a-360.*n));
+    var r=right(f,cam.bank.x+t*(spin-360.*wrap));
     if(t>0.) {
         let a=unit(cam.aim.xyz-cam.eye.xyz);
         if(max(abs(a.y),abs(f.y))>.997) {

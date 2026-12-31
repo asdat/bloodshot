@@ -1,9 +1,28 @@
 #pragma once
 #include "../../compute.h"
-#include "../transport.h"
+#include "../packet_layout.h"
 #include "../maps.h"
 
-enum { PageWidth=8192, MaxPages=8192 };
+enum { PageWidth=8192, MaxPages=8192, FogAirExtWords=12 };
+static inline bool pt_has_fog_air_ext(const World *w) {
+  return w->fog3.x>0.f || w->fog3.y>0.f || w->fog3.z>0.f ||
+         w->air0.y>0.f || w->air0.z>0.f || w->air1.x>0.f || w->air1.y>0.f;
+}
+static inline bool pt_mat_ext_full(const BsMatExt *ext) {
+  return ext && (ext->present_bits ||
+                 (ext->weather_flags&~(uint32_t)BS_WEATHER_TRIPLANAR) ||
+                 ext->weave_warp || ext->weft_finish || ext->weft_anisotropy!=0.f ||
+                 ext->sheer ||
+                 ext->fiber_tt || ext->fiber_tint);
+}
+static inline bool pt_has_sheer_cover(const World *w) {
+  for (unsigned j=0;j<w->count;j++) {
+    const Object *o=w->objects+j;
+    if (o->m.finish.w==0.f && o->m.medium.w<=1.f && o->ext &&
+        (o->ext->sheer&(uint32_t)BS_MAT_EXT_SHEER_COVER_MASK)!=0u) return true;
+  }
+  return false;
+}
 typedef struct {
   Storage buffer;
   WGPUTexture texture;
@@ -29,39 +48,11 @@ typedef struct TraceBuffers {
 // Exact counts include the cached prefix and each posed mesh instance.
 // Keep the sizes on the host; no bounds decision depends on the driver.
 typedef struct {
-  size_t nodes,words,vertices,sky,texels;
+  size_t nodes,words,vertices,sky,texels,light_tree_words,medium_words,vol_words,sphere_nodes,sphere_words,me_words;
   unsigned rows;
-  bool paged;
+  bool paged,mat_ext,fog_air_ext;
 } Layout;
 
-// film.wgsl.inc. Chunks use aligned uniform offsets, not queue writes to
-// one address between commands in a single submission.
-typedef struct {
-  float camera[CameraWords];
-  uint32_t width,height,top,lights,origin,rows,first,end,sky,align,sw,sh,mode;
-  float env_p;
-  uint32_t backdrop,di_base,di_origin,di_rows,di_fields,cells,iteration,panes;
-  uint32_t stellar,draws,orbit,count,coal,clusters;
-  V4 domain;
-  float map_pitch;
-  uint32_t pilots,mists;
-  float contact_range,contact_loss;
-  float fog_sun_inscatter,fog_anisotropy,fog_pad;
-  V4 fog0,fog1;
-} Batch;
-typedef struct {
-  Material m;
-  V4 nx,ny,nz;
-  uint32_t mesh,mask,span,light;
-} DrawPacket;
-typedef struct {
-  V4 total,normal_z,tint_rough;
-  uint32_t id,samples;
-  float second,third;
-  V4 worst,next;
-} Pixel;
-static_assert(sizeof(Batch)==512 && offsetof(Batch,sw)==360 && offsetof(Batch,backdrop)==376 && offsetof(Batch,domain)==432 && offsetof(Batch,fog0)==480);
-static_assert(sizeof(DrawPacket)==4*DrawWords+64 && sizeof(DrawPacket)==480 && sizeof(Pixel)==96);
 #pragma GCC visibility push(hidden)
 bool pt_reserve(Compute *g,Table *table,bool paged,size_t bytes);
 void pt_write(Compute *g,Table *table,size_t offset,const void *data,size_t bytes);

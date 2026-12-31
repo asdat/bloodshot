@@ -47,6 +47,7 @@ float probe_weight(constant Camera &c, float3 pos, float3 n) {
     return 1.f - smoothstep(.5f, 1.5f, length(coord - clamped));
 }
 uint lamp_ignore(device const Object &lamp) {
+    if (!has_shadow_groups) return 0u;
     float k = lamp.finish.w;
     return (k == 1 || k == 2 || k == 3 || k == 7 || k == 8) ? uint(lamp.cone.w) : 0u;
 }
@@ -122,13 +123,6 @@ float plasma_noise(float3 p) {
     return mix(u.x,u.y,f.y);
 }
 
-#if MOVING == 2
-#define WORLD_TAGS instancing,instance_motion,primitive_motion
-#elif MOVING
-#define WORLD_TAGS instancing,instance_motion
-#else
-#define WORLD_TAGS instancing
-#endif
 using Tree=acceleration_structure<WORLD_TAGS>;
 using Query=intersector<triangle_data,WORLD_TAGS>;
 auto intersect_ray(intersector<triangle_data,instancing> q,ray r,instance_acceleration_structure tree,uint mask,float) {
@@ -159,7 +153,8 @@ Lens lens_at(constant Camera &c, float time) {
     if (dot(diff,diff)<=1e-20f) diff=c.target.xyz-c.eye.xyz;
     float3 f=dot(diff,diff)>1e-20f ? normalize(diff) : float3(0,0,1), right=lens_right(-f);
     float spin=c.bank.y-c.bank.x;
-    float a=(c.bank.x+t*(spin-360.f*rint(spin/360.f)))*.01745329252f;
+    // Keep IEEE division under MTLMathModeRelaxed so near-half-turn wraps match CPU and PassReveal3D.
+    float a=(c.bank.x+t*(spin-360.f*round(precise::divide(spin,360.f))))*.01745329252f;
     right=cos(a)*right-sin(a)*cross(right,f);
     if (t>0) {
         float3 open_diff=c.target.xyz-c.eye.xyz;
@@ -256,7 +251,7 @@ static inline MediumStack medium_empty() {
     return MediumStack{{-1,-1,-1,-1,-1,-1,-1,-1},{0,0,0,0,0,0,0,0},0};
 }
 static inline int medium_top(thread const MediumStack &st) { return st.n>0 ? st.id[st.n-1] : -1; }
-static inline uchar medium_top_prio(thread const MediumStack &st) { return st.n>0 ? st.prio[st.n-1] : uchar(0); }
+static inline uchar medium_top_prio(thread const MediumStack &st) { return (has_mat_ext || has_hetero_medium) && st.n>0 ? st.prio[st.n-1] : uchar(0); }
 static inline bool medium_has(thread const MediumStack &st, int obj) {
     for (int i=st.n-1;i>=0;--i)
         if (st.id[i]==obj) return true;
@@ -264,6 +259,12 @@ static inline bool medium_has(thread const MediumStack &st, int obj) {
 }
 static inline void medium_push(thread MediumStack &st, int obj, uchar prio=0) {
     if (medium_has(st,obj)) return;
+    if (!has_mat_ext && !has_hetero_medium) {
+        // All priorities tie. Preserve the eight-slot overflow rule.
+        if (st.n<kMediumStackCap) ++st.n;
+        st.id[st.n-1]=obj;
+        return;
+    }
     int pos=st.n;
     while (pos>0 && st.prio[pos-1]>prio) --pos;
     if (st.n<kMediumStackCap) {
@@ -289,10 +290,11 @@ static inline void medium_push(thread MediumStack &st, int obj, uchar prio=0) {
     }
 }
 static inline int medium_remove(thread MediumStack &st, int obj) {
-    for (int i=st.n-1;i>=0;--i) if (st.id[i]==obj) {
+    if (st.n && medium_top(st)==obj) { --st.n; return medium_top(st); }
+    for (int i=st.n-2;i>=0;--i) if (st.id[i]==obj) {
         for (int j=i;j+1<st.n;++j) {
             st.id[j]=st.id[j+1];
-            st.prio[j]=st.prio[j+1];
+            if (has_mat_ext || has_hetero_medium) st.prio[j]=st.prio[j+1];
         }
         --st.n;
         return medium_top(st);
@@ -300,16 +302,16 @@ static inline int medium_remove(thread MediumStack &st, int obj) {
     return medium_top(st);
 }
 static inline int medium_after_remove(thread const MediumStack &st, int obj) {
-    for (int i=st.n-1;i>=0;--i) if (st.id[i]==obj)
-        return i==st.n-1 ? (st.n>=2 ? st.id[st.n-2] : -1) : st.id[st.n-1];
-    return medium_top(st);
+    // Removing a buried or absent medium leaves the active medium unchanged.
+    int top=medium_top(st);
+    return top==obj ? (st.n>=2 ? st.id[st.n-2] : -1) : top;
 }
 // True when crossing an interior boundary occluded by a higher-priority (or,
 // on exit, currently active) enclosing dielectric. Callers still push/remove
 // the entry so the stack stays accurate once the outer medium is exited.
 static inline bool medium_false_boundary(thread const MediumStack &st, int hitId, uchar hitPrio, bool entering) {
     if (st.n<=0) return false;
-    return entering ? (hitPrio<st.prio[st.n-1]) : (st.id[st.n-1]!=hitId);
+    return entering ? (hitPrio<medium_top_prio(st)) : (st.id[st.n-1]!=hitId);
 }
 static inline float obj_ior(device const Object &o, bool disp, float lambda) {
     return disp && o.optic.z>0 && lambda>0 ? cauchy(o.medium.w,o.optic.z,lambda) : o.medium.w;

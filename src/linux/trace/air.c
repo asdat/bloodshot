@@ -1,3 +1,6 @@
+#ifndef _GNU_SOURCE
+#define _GNU_SOURCE
+#endif
 #include "air.h"
 
 Chord pt_chord(const float *c,Ray r,float end) {
@@ -22,9 +25,24 @@ Chord pt_thermal_chord(const float *c,Ray r,float end) {
 }
 static V vsin(V p) { return v3(sinf(p.x),sinf(p.y),sinf(p.z)); }
 static V vcos(V p) { return v3(cosf(p.x),cosf(p.y),cosf(p.z)); }
+static inline void vsincos(V p,V *s,V *c) {
+#ifdef __GLIBC__
+  float sx,cx,sy,cy,sz,cz;
+  sincosf(p.x,&sx,&cx);
+  sincosf(p.y,&sy,&cy);
+  sincosf(p.z,&sz,&cz);
+  *s=v3(sx,sy,sz);
+  *c=v3(cx,cy,cz);
+#else
+  *s=vsin(p);
+  *c=vcos(p);
+#endif
+}
 static V billow(V q,float t) {
   V p=q*1.51f+v3(.19f,-.14f,.11f)*t;
-  V v=vcos(p.yzx+.73f*vsin(p.zxy))-vsin(p.zxy-.57f*vcos(p.yzx));
+  V sp,cp;
+  vsincos(p,&sp,&cp);
+  V v=vcos(p.yzx+.73f*sp.zxy)-vsin(p.zxy-.57f*cp.yzx);
   V b=q+v*.46f+v3(.13f,-.106f,.048f)*t;
   return b+.18f*vsin(b.zxy*3.04f+vcos(b.yzx*2.37f+.13f*t));
 }
@@ -48,10 +66,13 @@ float pt_density(const float *c,V p) {
 // Merely exponentiating an unbiased optical depth overestimates T. Estimate
 // the Taylor remainder around each of three pivots on surviving paths.
 // Kettunen et al. (2021) §4; same estimator as pathtrace_air_mac.m.
-float pt_comb(const float *c,V origin,V delta,float tau,unsigned seed,unsigned taps) {
+static float comb_ends(const float *c,V origin,V delta,float tau,unsigned seed,unsigned taps,
+                       const float *d0,const float *d1) {
   if (!tau) return 1;
   unsigned order=hash32(seed^0x392c814bu);
-  float ends=pt_density(c,origin+delta)-pt_density(c,origin);
+  float a=d0 ? *d0 : pt_density(c,origin);
+  float b=d1 ? *d1 : pt_density(c,origin+delta);
+  float ends=b-a;
   float survival=bound(tau*.15f,1.f/64,.1f);
   bool correct=uniform(order)<survival;
   V pivot=rgb(0),product=rgb(0),series=rgb(0);
@@ -81,6 +102,9 @@ float pt_comb(const float *c,V origin,V delta,float tau,unsigned seed,unsigned t
   }
   return out/3;
 }
+float pt_comb(const float *c,V origin,V delta,float tau,unsigned seed,unsigned taps) {
+  return comb_ends(c,origin,delta,tau,seed,taps,NULL,NULL);
+}
 // For a homogeneous feather the extinction integrand is piecewise degree
 // nine. Split at the six inner faces and integrate each interval exactly
 // with a five-point Gauss rule. No random speckle in a held smoke matte.
@@ -107,7 +131,7 @@ static float rim_integral(const float *c,V p,V delta) {
   }
   return total;
 }
-float pt_air(const float *c,V p,V d,float length,unsigned seed) {
+float pt_air_ends(const float *c,V p,V d,float length,unsigned seed,const float *d0,const float *d1) {
   Chord chord=pt_chord(c,(Ray){p,d},length);
   float span=chord.end-chord.start;
   if (!(span>0)) return 1;
@@ -117,7 +141,13 @@ float pt_air(const float *c,V p,V d,float length,unsigned seed) {
     return expf(-tau);
   }
   unsigned n=bound(ceilf(lo(span*c[BS_CAM_AIR_FREQUENCY],22*tau*hi(c[BS_CAM_AIR_VARIATION],c[BS_CAM_AIR_BOX_FEATHER]))),2,8);
-  return pt_comb(c,p+d*chord.start,d*span,tau,seed,n);
+  // Reuse caller-supplied endpoint densities only when the chord matches p and p+d*length bit-for-bit.
+  const float *e0=chord.start==0.f ? d0 : NULL;
+  const float *e1=(chord.start==0.f && chord.end==length) ? d1 : NULL;
+  return comb_ends(c,p+d*chord.start,d*span,tau,seed,n,e0,e1);
+}
+float pt_air(const float *c,V p,V d,float length,unsigned seed) {
+  return pt_air_ends(c,p,d,length,seed,NULL,NULL);
 }
 static V4 loop_phase_weights(float time_s,float loop_hz) {
   float period=1.f/loop_hz;
@@ -472,9 +502,74 @@ static float mist_column(const Object *o,Ray r,float end,float time,float phase,
     sum+=filament(h+d*lerp(a,b,(j+phase)/24),m->cone.x,seed);
   return span*lerp(mass,sum/24,m->cone.y);
 }
+enum { MistHitCap=256u, MistStackCap=TreeDepth+4 };
+static inline bool mist_box_hit(const Node *nd,Ray r,V inv_d,float end) {
+  float t0=0.f,t1=end;
+  for (int k=0;k<3;k++) {
+    float d=r.d[k];
+    if (d==0.f) {
+      if (r.o[k]<nd->x[k] || r.o[k]>nd->y[k]) return false;
+      continue;
+    }
+    float id=inv_d[k];
+    if (!isfinite(id)) continue;
+    float a=(nd->x[k]-r.o[k])*id,b=(nd->y[k]-r.o[k])*id;
+    float mn=a<b ? a : b,mx=a>b ? a : b;
+    if (mn>t0) t0=mn;
+    if (mx<t1) t1=mx;
+  }
+  return !(t1<0.f || t0>t1*1.000001f);
+}
+// Collect candidate mist indices in ascending original order so floating-point
+// accumulation and per-puff phase offsets stay bit-identical to a linear scan.
+// Returns UINT32_MAX when the caller should fall back to scanning 0..w->mists.
+static uint32_t mist_collect(const World *w,Ray r,float end,float time,uint32_t hits[MistHitCap]) {
+  if (!w->mist_tree.nodes || !(time>=0.f && time<=1.f) || !finite3(r.o) || !finite3(r.d) || isnan(end))
+    return UINT32_MAX;
+  if (end<=0.f) return 0u;
+  V inv_d=v3(r.d.x!=0.f ? 1.f/r.d.x : 0.f,
+             r.d.y!=0.f ? 1.f/r.d.y : 0.f,
+             r.d.z!=0.f ? 1.f/r.d.z : 0.f);
+  const Node *nodes=w->mist_tree.nodes;
+  if (!mist_box_hit(&nodes[0],r,inv_d,end)) return 0u;
+  const uint32_t *order=w->mist_tree.order;
+  uint32_t stack[MistStackCap];
+  unsigned sp=0,nhits=0;
+  stack[sp++]=0u;
+  while (sp) {
+    const Node *nd=&nodes[stack[--sp]];
+    if (nd->count) {
+      if (nd->count>MistHitCap-nhits) return UINT32_MAX;
+      for (uint32_t i=0;i<nd->count;i++) hits[nhits++]=order[nd->start+i];
+      continue;
+    }
+    uint32_t left=nd->start,right=left+1u;
+    if (mist_box_hit(&nodes[left],r,inv_d,end)) {
+      if (sp>=MistStackCap) return UINT32_MAX;
+      stack[sp++]=left;
+    }
+    if (mist_box_hit(&nodes[right],r,inv_d,end)) {
+      if (sp>=MistStackCap) return UINT32_MAX;
+      stack[sp++]=right;
+    }
+  }
+  for (unsigned i=1;i<nhits;i++) {
+    uint32_t key=hits[i];
+    unsigned j=i;
+    while (j>0 && hits[j-1]>key) { hits[j]=hits[j-1]; j--; }
+    hits[j]=key;
+  }
+  return nhits;
+}
 V pt_mist_trans(const World *w,Ray r,float end,float time,float phase) {
+  uint32_t hits[MistHitCap];
+  uint32_t nhits=mist_collect(w,r,end,time,hits);
+  if (nhits==0u) return rgb(1.f);
+  bool all=nhits==UINT32_MAX;
+  unsigned count=all ? w->mists : nhits;
   V tau=rgb(0);
-  for (unsigned j=0;j<w->mists;j++) {
+  for (unsigned k=0;k<count;k++) {
+    unsigned j=all ? k : hits[k];
     const Object *o=w->objects+w->lights[w->count-1-j];
     float u=phase+.618034f*j;
     tau+=o->m.medium.xyz*mist_column(o,r,end,time,u-floorf(u),NULL);
@@ -483,10 +578,16 @@ V pt_mist_trans(const World *w,Ray r,float end,float time,float phase) {
 }
 void pt_mist(const World *w,Ray r,float end,float time,Net n,unsigned turn,
              float fog_dist,float fog_op,V *weight,V *sum) {
+  uint32_t hits[MistHitCap];
+  uint32_t nhits=mist_collect(w,r,end,time,hits);
+  if (nhits==0u) { *sum+=rgb(0.f); return; }
+  bool all=nhits==UINT32_MAX;
+  unsigned count=all ? w->mists : nhits;
   V tau=rgb(0),source=rgb(0);
   n.seed+=0x391b31u+7177u*turn;
   float phase=draw(n,0);
-  for (unsigned j=0;j<w->mists;j++) {
+  for (unsigned k=0;k<count;k++) {
+    unsigned j=all ? k : hits[k];
     const Object *o=w->objects+w->lights[w->count-1-j];
     float u=phase+.618034f*j,t_mid=0.f;
     V optical=o->m.medium.xyz*mist_column(o,r,end,time,u-floorf(u),&t_mid);

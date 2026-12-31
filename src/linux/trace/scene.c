@@ -24,14 +24,17 @@ static bool paint_valid(const float *paint,uint32_t n) {
   }
   return true;
 }
-static _Thread_local uint64_t bvh_built, bvh_reused;
 #ifndef _WIN32
+static _Thread_local uint64_t bvh_built, bvh_reused;
+static inline void bvh_stat_add(uint64_t b, uint64_t r) { bvh_built += b; bvh_reused += r; }
 uint64_t bloodshot_trace_bvh_stats(uint64_t *out, uint64_t len) {
   if (!out || len < 2) return 0;
   out[0] = bvh_built;
   out[1] = bvh_reused;
   return 1;
 }
+#else
+static inline void bvh_stat_add(uint64_t b, uint64_t r) { (void)b; (void)r; }
 #endif
 static void clear(Bank *b) {
   if (b->meshes)
@@ -42,120 +45,7 @@ static void clear(Bank *b) {
   free(b->indices);
   free(b->meshes);
 }
-static inline uint64_t mix64(uint64_t x) {
-  x ^= x >> 30;
-  x *= 0xbf58476d1ce4e5b9ull;
-  x ^= x >> 27;
-  x *= 0x94d049bb133111ebull;
-  return x ^ (x >> 31);
-}
-static inline uint32_t load_u32(const void *p) {
-  uint32_t u;
-  memcpy(&u, p, sizeof u);
-  return u;
-}
-// Cheap O(1) bucket key for reordered meshes. Every candidate is still
-// verified byte-for-byte in mesh_bytes_equal before its BVH is reused.
-static uint64_t mesh_sig(uint32_t count, uint32_t length, const float *v, const uint32_t *ix) {
-  uint64_t vw = 8ull * bank_vertices(count);
-  uint64_t h = mix64(((uint64_t)count << 32) | length);
-  if (vw) {
-    uint64_t p[4] = {0, vw / 3, (2 * vw) / 3, vw - 1};
-    for (unsigned k = 0; k < 4; k++) h = mix64(h ^ load_u32(v + p[k]));
-  }
-  if (length) {
-    uint32_t q[3] = {0, length / 2, length - 1};
-    for (unsigned k = 0; k < 3; k++) h = mix64(h ^ ix[q[k]]);
-  }
-  return h;
-}
-static bool mesh_bytes_equal(const Bank *old, uint32_t o, const float *nv_buf,
-                             const uint32_t *ni_buf, Span sp) {
-  const uint32_t *os = old->spans + 4ull * o;
-  if ((os[1] & GroomBit) || os[1] != sp.count || os[3] != sp.length) return false;
-  if (!old->meshes[o].tree.used || !old->meshes[o].tree.nodes) return false;
-  uint64_t vbytes = 32ull * bank_vertices(sp.count);
-  uint64_t ibytes = 4ull * sp.length;
-  return !memcmp(old->indices + os[2], ni_buf + sp.index, (size_t)ibytes) &&
-         !memcmp(old->vertices + 8ull * os[0], nv_buf + 8ull * sp.start, (size_t)vbytes);
-}
-// Match each range-checked non-groom mesh in `next` to at most one byte-identical
-// non-groom mesh in `old`, storing its index in `donor[m]` (or UINT32_MAX).
-// Mesh.tree (including Packed) and Mesh.flat are strictly mesh-local, so shifted
-// bank offsets reuse them verbatim; `old` stays untouched until commit.
-static bool match_reusable_meshes(const Bank *old, const Bank *next, uint32_t *donor) {
-  uint32_t old_n = old->ns / 4, new_n = next->ns / 4;
-  for (uint32_t m = 0; m < new_n; m++) donor[m] = UINT32_MAX;
-  uint8_t *claimed = calloc(old_n, 1);
-  if (!claimed) return false;
-  uint32_t unclaimed = 0;
-  for (uint32_t o = 0; o < old_n; o++) {
-    if (!(old->spans[4ull * o + 1] & GroomBit) &&
-        old->meshes[o].tree.used && old->meshes[o].tree.nodes)
-      unclaimed++;
-    else
-      claimed[o] = 1;
-  }
-  uint32_t misses = 0;
-  // Pass 1: same-slot fast path for topology changes anywhere in the bank.
-  for (uint32_t m = 0; m < new_n; m++) {
-    const uint32_t *ms = next->spans + 4ull * m;
-    if (ms[1] & GroomBit) continue;
-    Span sp = {ms[0], ms[1], ms[2], ms[3]};
-    if (m < old_n && !claimed[m] &&
-        mesh_bytes_equal(old, m, next->vertices, next->indices, sp)) {
-      donor[m] = m;
-      claimed[m] = 1;
-      unclaimed--;
-    } else {
-      misses++;
-    }
-  }
-  // Pass 2: sample-hashed lookup for inserted, removed, or reordered meshes.
-  if (misses && unclaimed) {
-    size_t cap = 16;
-    while (cap < (size_t)unclaimed * 2 && cap < (1u << 24)) cap <<= 1;
-    uint32_t *head = malloc(cap * sizeof(uint32_t));
-    uint32_t *link = malloc((size_t)old_n * sizeof(uint32_t));
-    if (!head || !link) { free(head); free(link); free(claimed); return false; }
-    memset(head, 0xff, cap * sizeof(uint32_t));
-    size_t mask = cap - 1;
-    for (uint32_t o = 0; o < old_n; o++) {
-      if (claimed[o]) continue;
-      const uint32_t *os = old->spans + 4ull * o;
-      size_t slot = (size_t)mesh_sig(os[1], os[3], old->vertices + 8ull * os[0],
-                                     old->indices + os[2]) & mask;
-      link[o] = head[slot];
-      head[slot] = o;
-    }
-    enum { MaxProbes = 32 };
-    for (uint32_t m = 0; m < new_n && unclaimed; m++) {
-      if (donor[m] != UINT32_MAX) continue;
-      const uint32_t *ms = next->spans + 4ull * m;
-      if (ms[1] & GroomBit) continue;
-      Span sp = {ms[0], ms[1], ms[2], ms[3]};
-      size_t slot = (size_t)mesh_sig(sp.count, sp.length, next->vertices + 8ull * sp.start,
-                                     next->indices + sp.index) & mask;
-      uint32_t *prev = &head[slot];
-      unsigned probes = 0;
-      while (*prev != UINT32_MAX && probes < MaxProbes) {
-        uint32_t o = *prev;
-        if (mesh_bytes_equal(old, o, next->vertices, next->indices, sp)) {
-          donor[m] = o;
-          *prev = link[o];
-          unclaimed--;
-          break;
-        }
-        prev = &link[o];
-        probes++;
-      }
-    }
-    free(head);
-    free(link);
-  }
-  free(claimed);
-  return true;
-}
+#include "scene_bvh_cache.h"
 #include "dyn_patch.h"
 static const char *geometry(Bank *b,Input in,const Patch *pose) {
   if (!in.v || !in.i || !in.s || !in.nv || !in.ni || !in.ns || in.nv%8 || in.ns%4 ||
@@ -210,7 +100,7 @@ static const char *geometry(Bank *b,Input in,const Patch *pose) {
       b->meshes[last]=m;
       memcpy(b->vertices+cut,tail,4*(nv-cut));
       b->version++;
-      bvh_built++;
+      bvh_stat_add(1, 0);
       return NULL;
     }
   }
@@ -282,8 +172,7 @@ static const char *geometry(Bank *b,Input in,const Patch *pose) {
     }
     free(donor);
   }
-  bvh_built+=built_now;
-  bvh_reused+=reused_now;
+  bvh_stat_add(built_now, reused_now);
   clear(b);
   *b=next;
   return NULL;
@@ -429,7 +318,18 @@ const char *pt_prepare(Scene *s,Input in,const Patch *pose,unsigned control) {
         if (!srt_valid(oa,ob))
           return "Scene3D moving_instance_trs requires orthogonal (shear-free) transforms with matching handedness";
       } else if (!invertible(oa,ob)) {
-        return "singular Scene3D transform";
+        static _Thread_local char msg[192];
+        unsigned obj=(k-CameraWords)/DrawWords;
+        unsigned tick=(unsigned)c[BS_CAM_SAMPLE_TICK];
+        int kind=(int)q[BS_DRAW_KIND_SLOT];
+        unsigned mesh=(unsigned)q[BS_DRAW_MESH_SLOT];
+        if (age)
+          snprintf(msg,sizeof msg,"singular Scene3D transform (frame %u, history age %u, object %u, kind %d, mesh %u)",
+                   tick,age,obj,kind,mesh);
+        else
+          snprintf(msg,sizeof msg,"singular Scene3D transform (frame %u, object %u, kind %d, mesh %u)",
+                   tick,obj,kind,mesh);
+        return msg;
       }
     }
     if (jets && !burst) return "Scene3D streams require a burst plume";
@@ -445,6 +345,7 @@ const char *pt_prepare(Scene *s,Input in,const Patch *pose,unsigned control) {
   if ((err=pt_mat_ext_bind_pending(s->maps))) return err;
   if ((err=pt_spheres_bind_pending(s->maps))) return err;
   if ((err=pt_mediums_bind_pending(s->maps))) return err;
+  if ((err=pt_maps_flush(s->maps))) return err;
   if (s->bank.grooms && (err=pt_grow_guides(&s->bank,p,stride))) return err;
   float *packet=realloc(s->packet,in.np*4);
   if (!packet) return "cannot stage Scene3D packet";
@@ -524,17 +425,19 @@ const char *pt_world(World *w,Scene *s,const float *c) {
     bool panel_light=kind==BS_DRAW_SOFTBOX || kind==BS_DRAW_STUDIO_LIGHT ||
                      kind==BS_DRAW_DIFFUSER || kind==BS_DRAW_SILK;
     if (panel_light && m->cone.y>0.f) o->mask&=~(uint32_t)Shadow;
-    Box local=node_box(w->bank->meshes[o->mesh].tree.nodes[0]);
-    boxes[j]=box_transform(local,o->open);
-    if (o->moves) {
-      if (m->close_origin.w==BS_MOTION_SRT) {
-        for (int k=1;k<BS_MOTION_SRT_KEYS;k++) {
-          Box kb=box_transform(local,srt_pose_key(o->open,o->close,(float)k/(float)(BS_MOTION_SRT_KEYS-1)));
-          boxes[j]=include(include(boxes[j],kb.min),kb.max);
+    if (o->mask) {
+      Box local=node_box(w->bank->meshes[o->mesh].tree.nodes[0]);
+      boxes[j]=box_transform(local,o->open);
+      if (o->moves) {
+        if (m->close_origin.w==BS_MOTION_SRT) {
+          for (int k=1;k<BS_MOTION_SRT_KEYS;k++) {
+            Box kb=box_transform(local,srt_pose_key(o->open,o->close,(float)k/(float)(BS_MOTION_SRT_KEYS-1)));
+            boxes[j]=include(include(boxes[j],kb.min),kb.max);
+          }
+        } else {
+          Box end=box_transform(local,o->close);
+          boxes[j]=include(include(boxes[j],end.min),end.max);
         }
-      } else {
-        Box end=box_transform(local,o->close);
-        boxes[j]=include(include(boxes[j],end.min),end.max);
       }
     }
     if (kind==BS_DRAW_REGOLITH && m->medium.w<=1) w->orbit=o;
@@ -603,7 +506,47 @@ const char *pt_world(World *w,Scene *s,const float *c) {
       boxes[j]=box_transform(node_box(o->canopy->tree.nodes[0]),o->open);
     }
   }
-  if (!pt_build(&w->tree,boxes,count)) goto oom;
+  // Omit mask==0 handles (field lights, fog, mist, plumes, inactive or analytic
+  // null-medium boxes) so non-intersectable draws never enter the instance TLAS.
+  uint32_t active=0;
+  for (uint32_t j=0;j<count;j++) if (w->objects[j].mask) {
+    w->objects[j].box=boxes[j];
+    active++;
+  }
+  if (active==count) {
+    if (!pt_build(&w->tree,boxes,count)) goto oom;
+  } else if (active) {
+    uint32_t *ids=malloc((size_t)active*sizeof *ids);
+    if (!ids) goto oom;
+    for (uint32_t j=0,k=0;j<count;j++) if (w->objects[j].mask) {
+      boxes[k]=boxes[j];
+      ids[k++]=j;
+    }
+    bool ok=pt_build(&w->tree,boxes,active);
+    if (ok) for (uint32_t k=0;k<active;k++) w->tree.order[k]=ids[w->tree.order[k]];
+    free(ids);
+    if (!ok) goto oom;
+  }
+  if (w->mists>4u) {
+    bool finite_mists=true;
+    for (uint32_t j=0;j<w->mists;j++) {
+      const Object *o=w->objects+w->lights[count-1u-j];
+      V r=vabs(o->open.b.x)+vabs(o->open.b.y)+vabs(o->open.b.z);
+      V lo_c=o->open.o,hi_c=o->open.o;
+      if (o->moves) {
+        V rc=vabs(o->close.b.x)+vabs(o->close.b.y)+vabs(o->close.b.z);
+        r=vmax(r,rc);
+        lo_c=vmin(lo_c,o->close.o);
+        hi_c=vmax(hi_c,o->close.o);
+      }
+      V a=lo_c-r,b=hi_c+r;
+      V pad=vmax(rgb(1.e-5f),(vmax(vabs(a),vabs(b))+r)*1.e-4f);
+      a-=pad; b+=pad;
+      if (!finite3(a) || !finite3(b)) { finite_mists=false; break; }
+      boxes[j]=(Box){a,b};
+    }
+    if (finite_mists && !pt_build(&w->mist_tree,boxes,w->mists)) goto oom;
+  }
   free(boxes);
   if (total>0 && !w->stellar && w->light_count>1) {
     unsigned sun=w->light_count,n_sun=0;
@@ -667,6 +610,7 @@ void pt_release(World *w) {
     }
   }
   pt_free_tree(&w->tree);
+  pt_free_tree(&w->mist_tree);
   free(w->null_vols);
   free(w->light_tree);
   free(w->cache);

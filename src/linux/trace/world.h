@@ -80,6 +80,7 @@ typedef struct {
   Mesh *canopy;
   Pose open,close;
   Axes dual;
+  Box box; // world-space AABB saved when building the TLAS
   uint32_t mesh,mask;
   bool moves,null_med;
   float area,pmf,cdf;
@@ -123,6 +124,7 @@ typedef struct {
   V4 fog0,fog1,fog3,fog4,air0,air1;
   float fog_sun_inscatter,fog_anisotropy;
   Tree tree;
+  Tree mist_tree;
   bool panes,glass,dispersion,stellar,softboxes,nested_prio,med_analytic,med_tlas_nulls,alpha,holdout,reveal;
   unsigned pilots;
   const Object *orbit;
@@ -139,6 +141,12 @@ typedef struct {
 } World;
 static inline bool pt_is_sphere_hit(const World *w,uint32_t id) {
   return w->spheres && id!=UINT32_MAX && id>=w->count;
+}
+// Shared guard for straight-through non-dispersive dielectric shadow rays.
+static inline bool pt_clear_shadow(const World *w) {
+  return w->glass && !w->dispersion && w->c &&
+         w->c[BS_CAM_DENOISE_PASSES]>0 && w->c[BS_CAM_HISTORY_COUNT]==0 &&
+         w->c[BS_CAM_FIREFLY_LIMIT]>0 && w->c[BS_CAM_PHOTONS]==0 && w->c[BS_CAM_BOUNCES]>=4;
 }
 typedef struct {
   const float *data;
@@ -161,6 +169,7 @@ typedef struct {
   unsigned control;
   bool stellar;
   struct TraceBuffers *device;
+  uint64_t vk_id; // Stable cache identity, independent of host address reuse.
   struct History *history;
   struct Fire *fire;
   struct PtMatExt *mat_ext;
@@ -193,6 +202,8 @@ const char *pt_maps(Maps **maps,const uint32_t *p,uint32_t n);
 void pt_retain(Maps *maps);
 const char *pt_bind(Maps *maps,const Material *m,bool current);
 const char *pt_bind_ref(Maps *maps,uint32_t mask_ref);
+const char *pt_maps_flush(Maps *maps);
+void pt_maps_discard(Maps *maps);
 V pt_tex(const Maps *maps,float binding,bool color,V2 uv,V2 dx,V2 dy);
 float pt_tex_a(const Maps *maps,float binding,bool color,V2 uv,V2 dx,V2 dy);
 V2 pt_tex_size(const Maps *maps,float binding,bool color);

@@ -2,6 +2,7 @@
 // encoder binding. Fluid integration and checkpoint slots live in
 // pathtrace_plume_mac.m; all state is under the canvas lock.
 #import "pathtrace_plume_slots.h"
+#include <float.h>
 #include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -80,6 +81,9 @@ static bool distill_one(BsTrace *frame,const BsObject *source,const BsPlumeExt *
     // exposure, and canvas/temporal caches hash the full BS_PLUME_EXT packet.)
     BsFireBox dynamics=box;
     dynamics.chemistry.y=0;
+    // Bucket subnormals separately so CPU (> 0) and GPU FTZ (== 0) never share a slot.
+    float radPeak=simd_reduce_max(box.power.xyz);
+    dynamics.power.xyz=simd_make_float3(radPeak>=FLT_MIN ? 1.f : (radPeak>0.f ? 2.f : 0.f),0.f,0.f);
     dynamics.solver.w=0;
     dynamics.ext.meta=simd_make_float4(0,0,0,0);
     dynamics.ext.look0=simd_make_float4(0,0,0,0);
@@ -91,7 +95,9 @@ static bool distill_one(BsTrace *frame,const BsObject *source,const BsPlumeExt *
     float visc=coupled ? 0.f : source->surface.w;
     if (visc>0.f) [key appendBytes:&visc length:sizeof(visc)];
     BsMovingObbSet moving;
-    collect_plume_key_and_lights(frame,objects,&box,age,shutter,&moving,key);
+    uint8_t lightIgnore[8];
+    uint32_t lightObj[8];
+    collect_plume_key_and_lights(frame,objects,&box,age,shutter,&moving,lightIgnore,lightObj,key);
     bool hit=false;
     unsigned slotIdx=0;
     BsPlumeSlot *sl=bs_plume_acquire_slot(key,sflags,&slotIdx,&hit);
@@ -102,6 +108,8 @@ static bool distill_one(BsTrace *frame,const BsObject *source,const BsPlumeExt *
     sl->viscosity=visc;
     bs_aether_select_slot(slotIdx);
     sl->moving=moving;
+    memcpy(sl->lightIgnore,lightIgnore,sizeof(lightIgnore));
+    memcpy(sl->lightObj,lightObj,sizeof(lightObj));
     if (!hit) {
         if (!bs_plume_storage(sl,&box,err,cap) ||
             !bs_fire_surface(sl->shape,&sl->meshVel,&box,shutter,objects,frame->count,vertices.contents,indices.contents,err,cap)) {
@@ -125,7 +133,7 @@ static bool distill_one(BsTrace *frame,const BsObject *source,const BsPlumeExt *
     bool hasSettle=!coupled && box.solver.z>0.f;
     bool hasVisc=visc>0.f;
     if ((sflags || rmode || hasMov || hasSettle || hasVisc) &&
-        !bs_aether_init(bs_plume_library(),&box,sflags,rmode,hasMov,hasSettle,hasVisc,err,cap)) {
+        !bs_aether_init(&box,sflags,rmode,hasMov,hasSettle,hasVisc,err,cap)) {
         bs_plume_slot_forget(slotIdx);
         return false;
     }

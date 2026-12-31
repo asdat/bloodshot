@@ -415,7 +415,15 @@ bool bs_video_open(BsVideoReader *r, const uint8_t *path, uint64_t len, uint64_t
     }];
     if (dispatch_semaphore_wait(loaded, dispatch_time(DISPATCH_TIME_NOW, 10LL * NSEC_PER_SEC)))
         return bs_video_fail("timed out loading video tracks");
-    if (!track) return bs_video_fail(bs_ns_error_text(@"no readable video track", load_error).UTF8String);
+    if (!track) {
+        NSString *ext = url.pathExtension.lowercaseString;
+        if ([ext isEqualToString:@"mkv"] || [ext isEqualToString:@"mk3d"] || [ext isEqualToString:@"webm"]) {
+            return bs_video_fail(bs_ns_error_text(
+                @"no readable video track (AVFoundation does not support Matroska/WebM; remux to MP4 or MOV)",
+                load_error).UTF8String);
+        }
+        return bs_video_fail(bs_ns_error_text(@"no readable video track", load_error).UTF8String);
+    }
     if (!track.canProvideSampleCursors || track.formatDescriptions.count != 1)
         return bs_video_fail("unsupported video codec, container or format change");
     CMVideoFormatDescriptionRef format = (__bridge CMVideoFormatDescriptionRef)track.formatDescriptions.firstObject;
@@ -496,7 +504,18 @@ bool bs_video_open(BsVideoReader *r, const uint8_t *path, uint64_t len, uint64_t
     meta[10] = r->display_width;
     meta[11] = r->display_height;
     meta[12] = r->orientation;
+    r->source_path = [name copy];
+    r->owner = pthread_self();
     return true;
+}
+
+uint64_t bs_video_copy_path(BsVideoReader *r, uint8_t *out, uint64_t cap) {
+    if (!r || !r->source_path || !pthread_equal(r->owner, pthread_self())) return 0;
+    const char *utf8 = r->source_path.UTF8String;
+    if (!utf8) return 0;
+    size_t len = strlen(utf8);
+    if (len && out && cap >= (uint64_t)len) memcpy(out, utf8, len);
+    return (uint64_t)len;
 }
 
 #pragma GCC visibility pop
